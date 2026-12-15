@@ -143,6 +143,14 @@ impl<'a> ReaderCacheScratch<'a> {
 }
 
 impl ReaderCacheScratch<'_> {
+    /// Lends the compressed scratch buffer (8 KB) to stream decoded 1 bpp
+    /// image rows from SD while drawing a reading page. Page draws never
+    /// overlap EPUB build or image-decode sessions, and `compressed` holds no
+    /// state across sessions.
+    pub(crate) fn image_band_mut(&mut self) -> &mut [u8] {
+        &mut self.compressed[..]
+    }
+
     /// Lends the scratch to an image pass, and a work list for it. A pass
     /// runs in an SD session of its own, never inside a build session, so
     /// all of it is idle: no spine streams (the compressed scratch, the
@@ -1163,14 +1171,12 @@ where
                         requested_global_page,
                         library,
                     );
-                    let cover = reader_cache_files::load_v2_cover_cache(root, cache_key, library);
                     esp_println::println!(
-                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={} cover={:?})",
+                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={})",
                         started.elapsed().as_millis(),
                         library.advertised_page_count(),
                         pages,
                         library.toc_count(),
-                        cover
                     );
                     true
                 }
@@ -1624,7 +1630,6 @@ where
         return Err(ReaderCacheError::Interrupted);
     }
     library.set_book_labels(package.meta.title, package.meta.author);
-    library.clear_cover();
     if !resuming {
         // Found afresh below: the OPF guide's text reference, else the nav's
         // bodymatter landmark (recorded while the TOC streams), else a guess.
@@ -1888,16 +1893,14 @@ where
     }
     reader_layout::rebuild_toc_page_targets(library);
     refresh_chapter_tracking(root, cache_key, source_identity, loaded_page, library);
-    let cover = reader_cache_files::load_v2_cover_cache(root, cache_key, library);
     esp_println::println!("epub: stage PublishLoaded");
     esp_println::println!(
-        "epub: book cache session ready after {} ms (pages={} sections={} seed_sections={} partial={} cover={:?} key {} next_spine={:?})",
+        "epub: book cache session ready after {} ms (pages={} sections={} seed_sections={} partial={} key {} next_spine={:?})",
         open_started.elapsed().as_millis(),
         library.book_total_pages,
         library.book_sections.len(),
         library.seed.sections.len(),
         book_partial,
-        cover,
         cache_key,
         library.book_next_spine()
     );

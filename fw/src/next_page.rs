@@ -61,7 +61,6 @@ use crate::{BUTTON_PRESSES, DISPLAY_COMMANDS, STORAGE_COMMANDS};
 use app_core::{ReadingPageKey, RenderRequest};
 use core::sync::atomic::Ordering;
 use display::fb::Framebuffer;
-use display::BAND_BYTES;
 use embassy_time::Instant;
 
 /// The render the app last offered and the press count it was made at.
@@ -205,7 +204,6 @@ impl NextPage {
         &mut self,
         epd: &mut Epd,
         fb: &mut Framebuffer,
-        tx_band: &mut [u8; BAND_BYTES],
         store: &ReaderStore,
         panel_ready: bool,
     ) -> bool {
@@ -213,7 +211,7 @@ impl NextPage {
             return true;
         };
         let started = Instant::now();
-        let written = display_flush::stage_frame(epd, fb, tx_band, || {
+        let written = display_flush::stage_frame(epd, fb, || {
             drawn.presses.current() && DISPLAY_COMMANDS.is_empty() && STORAGE_COMMANDS.is_empty()
         })
         .await;

@@ -28,19 +28,17 @@ pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn flush(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     screen_on: bool,
     mode: RefreshMode,
     prev_staged: bool,
     quick_allowed: bool,
 ) -> Result<(), PanelError> {
     let bw_start = Instant::now();
-    write_ram(epd, CMD_WRITE_RAM_BW, fb, tx_band).await?;
+    write_ram(epd, CMD_WRITE_RAM_BW, fb).await?;
     esp_println::println!(
         "display: write BW RAM {:?} {} ms",
         mode,
@@ -50,7 +48,6 @@ pub(crate) async fn flush(
         epd,
         fb,
         prev_fb,
-        tx_band,
         screen_on,
         mode,
         prev_staged,
@@ -64,12 +61,10 @@ pub(crate) async fn flush(
 /// streaming the frame again. RED RAM is handled as [`flush`] handles it,
 /// so every mode works: Full and FastClean write `fb` (the staged frame)
 /// there too.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn flush_staged(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     screen_on: bool,
     mode: RefreshMode,
     prev_staged: bool,
@@ -80,7 +75,6 @@ pub(crate) async fn flush_staged(
         epd,
         fb,
         prev_fb,
-        tx_band,
         screen_on,
         mode,
         prev_staged,
@@ -97,20 +91,17 @@ pub(crate) async fn flush_staged(
 pub(crate) async fn stage_frame(
     epd: &mut Epd,
     fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     go_on: impl FnMut() -> bool,
 ) -> Result<bool, PanelError> {
-    write_ram_while(epd, CMD_WRITE_RAM_BW, fb, tx_band, go_on).await
+    write_ram_while(epd, CMD_WRITE_RAM_BW, fb, go_on).await
 }
 
 /// The rest of a flush once BW RAM holds `fb`: RED RAM as the mode needs
 /// it, then the waveform.
-#[allow(clippy::too_many_arguments)]
 async fn refresh(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     screen_on: bool,
     mode: RefreshMode,
     prev_staged: bool,
@@ -123,7 +114,7 @@ async fn refresh(
             esp_println::println!("display: RED RAM already holds previous");
         } else {
             let red_start = Instant::now();
-            write_ram(epd, CMD_WRITE_RAM_RED, prev_fb, tx_band).await?;
+            write_ram(epd, CMD_WRITE_RAM_RED, prev_fb).await?;
             esp_println::println!(
                 "display: write RED RAM previous {} ms",
                 red_start.elapsed().as_millis()
@@ -131,7 +122,7 @@ async fn refresh(
         }
     } else {
         let red_start = Instant::now();
-        write_ram(epd, CMD_WRITE_RAM_RED, fb, tx_band).await?;
+        write_ram(epd, CMD_WRITE_RAM_RED, fb).await?;
         esp_println::println!(
             "display: write RED RAM current {} ms",
             red_start.elapsed().as_millis()
@@ -197,12 +188,8 @@ async fn refresh(
 /// Stage `fb` (the frame just shown) into RED RAM while the panel is idle,
 /// so the next fast refresh can skip its previous-frame write entirely.
 /// Runs off the page-turn critical path, right after a refresh settles.
-pub(crate) async fn prestage_previous(
-    epd: &mut Epd,
-    fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
-) -> Result<(), PanelError> {
-    write_ram(epd, CMD_WRITE_RAM_RED, fb, tx_band).await
+pub(crate) async fn prestage_previous(epd: &mut Epd, fb: &Framebuffer) -> Result<(), PanelError> {
+    write_ram(epd, CMD_WRITE_RAM_RED, fb).await
 }
 
 pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
@@ -228,13 +215,8 @@ pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(epd.command(CMD_DEEP_SLEEP, &[0x01]).await?)
 }
 
-async fn write_ram(
-    epd: &mut Epd,
-    ram_command: u8,
-    fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
-) -> Result<(), PanelError> {
-    write_ram_while(epd, ram_command, fb, tx_band, || true)
+async fn write_ram(epd: &mut Epd, ram_command: u8, fb: &Framebuffer) -> Result<(), PanelError> {
+    write_ram_while(epd, ram_command, fb, || true)
         .await
         .map(|_| ())
 }
@@ -245,7 +227,6 @@ async fn write_ram_while(
     epd: &mut Epd,
     ram_command: u8,
     fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     mut go_on: impl FnMut() -> bool,
 ) -> Result<bool, PanelError> {
     let rect = Rect::FULL;
@@ -264,10 +245,17 @@ async fn write_ram_while(
             result = Ok(false);
             break;
         }
-        let len = fill_transformed_band(fb, y, tx_band);
-        // One DMA transfer per band: SpiDmaBus chunks internally against
-        // its 8000-byte buffer, which dma_buffers!(8000) sized to match.
-        if let Err(err) = epd.ram_chunk(&tx_band[..len]).await {
+        // Transform directly into the SPI DMA TX buffer: one GDMA transfer per
+        // band with no intermediate 8 KB staging buffer or copy.
+        if let Err(err) = epd
+            .ram_chunk_with(|buf| {
+                let band: &mut [u8; BAND_BYTES] = (&mut buf[..BAND_BYTES])
+                    .try_into()
+                    .expect("DMA TX buffer fits one band");
+                fill_transformed_band(fb, y, band)
+            })
+            .await
+        {
             result = Err(err);
             break;
         }

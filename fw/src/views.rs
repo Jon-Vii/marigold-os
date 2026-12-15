@@ -11,7 +11,7 @@ use display::Rect;
 use heapless::String;
 use ui::{
     app_render::{self, UiRenderModel},
-    UiBook, UiCover, UiLibraryStatus, UiTocItem,
+    UiBook, UiLibraryStatus, UiTocItem,
 };
 
 const SHOW_INPUT_DEBUG: bool = false;
@@ -232,14 +232,7 @@ fn ui_model<'a>(
             title,
             author,
             progress_permille: book_progress_permille(request),
-            cover: sd_library
-                .selected_cover(request.book_id)
-                .map(|cover| UiCover {
-                    width: cover.width,
-                    height: cover.height,
-                    stride: cover.stride,
-                    bits: cover.bits,
-                }),
+            cover: None,
         },
         library_status: ui_library_status(sd_library.status),
         library_entries: &library_entries[..library_count],

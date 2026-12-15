@@ -11,13 +11,12 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::cache::{
     book_v2_predates_images, book_v2_title_offset, decode_block, decode_book_v2_header,
-    decode_book_v2_section, decode_cover_header, decode_page, decode_section_v2_header, decode_toc,
-    decode_toc_chapter, decode_toc_file_header, encode_block, encode_book_v2_header,
-    encode_book_v2_section, encode_page, encode_section_v2_header, encode_toc,
-    encode_toc_file_header, section_file_name, BookV2Header, BookV2SectionRecord, SectionV2Header,
-    TocFileHeader, BLOCK_RECORD_BYTES, BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES,
-    CACHE_BOOK_FILE, CACHE_COVER_FILE, CACHE_ROOT_DIR, CACHE_SECTIONS_DIR,
-    CACHE_SECTION_FILE_BYTES, CACHE_STATE_FILE, CACHE_TOC_FILE, CACHE_V2_DIR, COVER_HEADER_BYTES,
+    decode_book_v2_section, decode_page, decode_section_v2_header, decode_toc, decode_toc_chapter,
+    decode_toc_file_header, encode_block, encode_book_v2_header, encode_book_v2_section,
+    encode_page, encode_section_v2_header, encode_toc, encode_toc_file_header, section_file_name,
+    BookV2Header, BookV2SectionRecord, SectionV2Header, TocFileHeader, BLOCK_RECORD_BYTES,
+    BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES, CACHE_BOOK_FILE, CACHE_ROOT_DIR,
+    CACHE_SECTIONS_DIR, CACHE_SECTION_FILE_BYTES, CACHE_STATE_FILE, CACHE_TOC_FILE, CACHE_V2_DIR,
     PAGE_RECORD_BYTES, SECTION_V2_HEADER_BYTES, TOC_CHAPTER_RECORD_BYTES, TOC_FILE_HEADER_BYTES,
     TOC_RECORD_BYTES,
 };
@@ -196,13 +195,6 @@ pub(crate) enum BookIndexLoadResult {
     BeforeImages {
         spacing_changed: bool,
     },
-    Miss,
-    Invalid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CoverLoadResult {
-    Hit,
     Miss,
     Invalid,
 }
@@ -533,41 +525,6 @@ where
     let file = xteink.open_file_in_dir(WIFI_FILE, Mode::ReadOnly).ok()?;
     let len = file.read(&mut bytes).ok()?;
     hal_ext::nvm::WifiCredentialsRecord::decode(&bytes[..len])
-}
-
-pub(crate) fn load_v2_cover_cache<
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    key: &str,
-    library: &mut ReaderStore,
-) -> CoverLoadResult
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    with_v2_cover_file(root, key, Mode::ReadOnly, |file| {
-        let mut header_bytes = [0u8; COVER_HEADER_BYTES];
-        if read_exact_file(file, &mut header_bytes).is_err() {
-            return CoverLoadResult::Invalid;
-        }
-        let Ok(header) = decode_cover_header(&header_bytes) else {
-            return CoverLoadResult::Invalid;
-        };
-        // Read straight into the store's cover buffer: a stack copy here is
-        // an ~8 KB frame on a path that already runs near the stack floor.
-        if read_exact_file(file, library.cover_bits_mut()).is_err() {
-            library.clear_cover();
-            return CoverLoadResult::Invalid;
-        }
-        library.finish_cover_load(header.width, header.height);
-        CoverLoadResult::Hit
-    })
-    .unwrap_or(CoverLoadResult::Miss)
 }
 
 /// Read just the book's total page count from the V2 index header,
@@ -2119,30 +2076,6 @@ where
         !records.is_empty() && file.write(records).is_ok() || records.is_empty()
     })
     .unwrap_or(false)
-}
-
-fn with_v2_cover_file<
-    R,
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    key: &str,
-    mode: Mode,
-    f: impl for<'a> FnOnce(&File<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>) -> R,
-) -> Option<R>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
-    let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
-    let book_dir = cache.open_dir(key).ok()?;
-    let file = book_dir.open_file_in_dir(CACHE_COVER_FILE, mode).ok()?;
-    Some(f(&file))
 }
 
 fn load_v2_section_body<

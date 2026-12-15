@@ -1,7 +1,143 @@
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal::digital::{InputPin, OutputPin};
+use embedded_hal::spi as blocking_spi;
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiBus;
+use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
+use esp_hal::spi::master::{Config as SpiConfig, ConfigError, SpiDmaBus, SpiDmaTransfer};
+use esp_hal::Async;
+
+/// Restores `SpiDmaBus` if an in-place DMA write future is cancelled while a
+/// transfer is still in flight.
+struct RestoreGuard<'a, 'd> {
+    slot: &'a mut Option<SpiDmaBus<'d, Async>>,
+    rx: Option<DmaRxBuf>,
+    transfer: Option<SpiDmaTransfer<'d, Async, DmaTxBuf>>,
+}
+
+impl Drop for RestoreGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let (Some(rx), Some(mut transfer)) = (self.rx.take(), self.transfer.take()) {
+            transfer.cancel();
+            let (spi, tx) = transfer.wait();
+            *self.slot = Some(spi.with_buffers(rx, tx));
+        }
+    }
+}
+
+/// Async SPI DMA bus that allows filling its DMA TX buffer in place before
+/// starting a transfer, avoiding a second band-sized staging buffer and copy
+/// while still implementing both blocking and async `SpiBus` traits.
+pub struct DirectSpiDmaBus<'d> {
+    bus: Option<SpiDmaBus<'d, Async>>,
+}
+
+impl<'d> DirectSpiDmaBus<'d> {
+    pub fn new(bus: SpiDmaBus<'d, Async>) -> Self {
+        Self { bus: Some(bus) }
+    }
+
+    fn bus_mut(&mut self) -> &mut SpiDmaBus<'d, Async> {
+        self.bus
+            .as_mut()
+            .expect("SPI DMA bus restored after transfer")
+    }
+
+    pub fn apply_config(&mut self, config: &SpiConfig) -> Result<(), ConfigError> {
+        self.bus_mut().apply_config(config)
+    }
+
+    /// Fill the TX DMA buffer directly via `fill` and stream the returned byte
+    /// count onto the SPI bus without an intermediate copy.
+    pub async fn write_in_place(
+        &mut self,
+        fill: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Result<(), esp_hal::spi::Error> {
+        let bus = self
+            .bus
+            .take()
+            .expect("SPI DMA bus restored after transfer");
+        let (spi, rx, mut tx) = bus.split();
+        let len = fill(tx.as_mut_slice());
+        if len == 0 {
+            self.bus = Some(spi.with_buffers(rx, tx));
+            return Ok(());
+        }
+        assert!(
+            len <= tx.capacity(),
+            "in-place SPI write length exceeds DMA TX buffer capacity"
+        );
+        match spi.write(len, tx) {
+            Ok(transfer) => {
+                let mut guard = RestoreGuard {
+                    slot: &mut self.bus,
+                    rx: Some(rx),
+                    transfer: Some(transfer),
+                };
+                if let Some(active) = guard.transfer.as_mut() {
+                    active.wait_for_done().await;
+                }
+                if let (Some(rx), Some(transfer)) = (guard.rx.take(), guard.transfer.take()) {
+                    let (spi, tx) = transfer.wait();
+                    *guard.slot = Some(spi.with_buffers(rx, tx));
+                }
+                Ok(())
+            }
+            Err((err, spi, tx)) => {
+                self.bus = Some(spi.with_buffers(rx, tx));
+                Err(err)
+            }
+        }
+    }
+}
+
+impl blocking_spi::ErrorType for DirectSpiDmaBus<'_> {
+    type Error = esp_hal::spi::Error;
+}
+
+impl blocking_spi::SpiBus for DirectSpiDmaBus<'_> {
+    fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.bus_mut().read(words)
+    }
+
+    fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
+        self.bus_mut().write(words)
+    }
+
+    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+        self.bus_mut().transfer(read, write)
+    }
+
+    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.bus_mut().transfer_in_place(words)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        blocking_spi::SpiBus::flush(self.bus_mut())
+    }
+}
+
+impl SpiBus for DirectSpiDmaBus<'_> {
+    async fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.bus_mut().read_async(words).await
+    }
+
+    async fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
+        self.bus_mut().write_async(words).await
+    }
+
+    async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+        self.bus_mut().transfer_async(read, write).await
+    }
+
+    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.bus_mut().transfer_in_place_async(words).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusyError {
@@ -141,5 +277,22 @@ where
 
     fn deselect(&mut self) {
         let _ = self.cs.set_high();
+    }
+}
+
+impl<'d, CS, DC, BUSY, RST> EpdBus<DirectSpiDmaBus<'d>, CS, DC, BUSY, RST>
+where
+    CS: OutputPin,
+    DC: OutputPin,
+    BUSY: InputPin + Wait,
+    RST: OutputPin,
+{
+    /// Fill the SPI DMA TX buffer in place and send the returned byte count as
+    /// part of an active RAM write (`begin_ram_write` .. `end_ram_write`).
+    pub async fn ram_chunk_with(
+        &mut self,
+        fill: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Result<(), esp_hal::spi::Error> {
+        self.spi.write_in_place(fill).await
     }
 }

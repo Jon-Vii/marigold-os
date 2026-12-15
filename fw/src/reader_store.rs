@@ -2,8 +2,8 @@ use app_core::{ReaderSource, MAX_SD_CHAPTERS};
 use display::font::{FontStyle, TypeSettings};
 use heapless::String;
 use proto::cache::{
-    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES, COVER_BYTES,
-    COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH, TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
+    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES,
+    TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
 };
 use proto::image::token::IMAGE_TOKEN_MAX_BYTES;
 use proto::text::{TextAlign, TextRole};
@@ -426,13 +426,6 @@ impl FirmwareFileEntry {
     }
 }
 
-pub(crate) struct ReaderCover<'a> {
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-    pub(crate) stride: u16,
-    pub(crate) bits: &'a [u8; COVER_BYTES],
-}
-
 pub(crate) struct TocItem<'a> {
     pub(crate) title: &'a str,
     pub(crate) level: u8,
@@ -554,10 +547,6 @@ pub(crate) struct ReaderStore {
     pub(crate) author: String<64>,
     pub(crate) error: String<32>,
     pub(crate) cache_key: String<CACHE_KEY_BYTES>,
-    pub(crate) cover_ready: bool,
-    pub(crate) cover_width: u16,
-    pub(crate) cover_height: u16,
-    pub(crate) cover_bits: [u8; COVER_BYTES],
     pub(crate) cached_spine: u16,
     pub(crate) section_partial: bool,
     pub(crate) book_total_pages: u32,
@@ -672,10 +661,6 @@ impl ReaderStore {
             author: String::new(),
             error: String::new(),
             cache_key: String::new(),
-            cover_ready: false,
-            cover_width: COVER_WIDTH as u16,
-            cover_height: COVER_HEIGHT as u16,
-            cover_bits: [0; COVER_BYTES],
             cached_spine: 0,
             section_partial: false,
             book_total_pages: 0,
@@ -1017,27 +1002,6 @@ impl ReaderStore {
             *record = EMPTY_TOC_RECORD;
             self.toc_page[index] = 0;
         }
-    }
-
-    pub(crate) fn clear_cover(&mut self) {
-        self.cover_ready = false;
-        self.cover_width = COVER_WIDTH as u16;
-        self.cover_height = COVER_HEIGHT as u16;
-        self.cover_bits.fill(0);
-    }
-
-    /// Expose the cover buffer for direct file reads. The cover is marked
-    /// not-ready until [`Self::finish_cover_load`] validates it, so a failed
-    /// read can never leave a half-written cover visible.
-    pub(crate) fn cover_bits_mut(&mut self) -> &mut [u8; COVER_BYTES] {
-        self.cover_ready = false;
-        &mut self.cover_bits
-    }
-
-    pub(crate) fn finish_cover_load(&mut self, width: u16, height: u16) {
-        self.cover_width = width;
-        self.cover_height = height;
-        self.cover_ready = true;
     }
 
     /// Drops block `first` and every block after it, and the pages that
@@ -2046,21 +2010,6 @@ impl ReaderStore {
             .and_then(|index| self.catalog_entry(index))
             .map(|entry| (entry.display_label.as_str(), ""))
             .unwrap_or((fallback_title, fallback_author))
-    }
-
-    pub(crate) fn selected_cover(&self, book_id: u32) -> Option<ReaderCover<'_>> {
-        if !ReaderSource::from_book_id(book_id).is_sd()
-            || self.current_index != Self::selected_book_index(book_id)
-            || !self.cover_ready
-        {
-            return None;
-        }
-        Some(ReaderCover {
-            width: self.cover_width,
-            height: self.cover_height,
-            stride: COVER_STRIDE as u16,
-            bits: &self.cover_bits,
-        })
     }
 
     pub(crate) fn reader_status(&self) -> BookLoadStatus {

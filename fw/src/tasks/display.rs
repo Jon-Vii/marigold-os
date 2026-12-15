@@ -19,7 +19,6 @@ use app_core::{
 use core::sync::atomic::Ordering;
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
-use display::BAND_BYTES;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant};
 use esp_hal::gpio::Output;
@@ -69,8 +68,6 @@ pub async fn run(
     // The previous-frame buffer sits in dram2 so the radio's statics fit
     // in main DRAM; same exclusive &'static mut as the old local cell.
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
-    static TX_BAND: static_cell::StaticCell<[u8; BAND_BYTES]> = static_cell::StaticCell::new();
-    let tx_band = TX_BAND.init([0; BAND_BYTES]);
     // Present from boot until a sync session borrows it for the radio; that
     // session ends in a reset, so it never needs rebuilding.
     let mut epub_scratch = Some(scratch);
@@ -247,7 +244,6 @@ pub async fn run(
                     .stage(
                         &mut epd,
                         fb,
-                        tx_band,
                         sd_library,
                         panel_ready
                             && refresh_planner.screen_on()
@@ -331,7 +327,7 @@ pub async fn run(
                         request,
                         sd_library,
                         font_metrics,
-                        tx_band,
+                        epub_scratch.as_deref_mut(),
                     )
                 {
                     crate::views::render(fb, request, sd_library);
@@ -368,7 +364,6 @@ pub async fn run(
                         &mut epd,
                         fb,
                         prev_fb,
-                        tx_band,
                         refresh_planner.screen_on(),
                         mode,
                         prev_prestaged,
@@ -380,7 +375,6 @@ pub async fn run(
                         &mut epd,
                         fb,
                         prev_fb,
-                        tx_band,
                         refresh_planner.screen_on(),
                         mode,
                         prev_prestaged,
@@ -402,9 +396,7 @@ pub async fn run(
                         && sd_library.portrait() == app_core::is_portrait(request.orientation);
                     prev_fb.copy_from(fb);
                     let prestage_start = Instant::now();
-                    prev_prestaged = display_flush::prestage_previous(&mut epd, fb, tx_band)
-                        .await
-                        .is_ok();
+                    prev_prestaged = display_flush::prestage_previous(&mut epd, fb).await.is_ok();
                     let stage_note = stage.label();
                     // On a staged page layout_ms is the check that it still
                     // holds and flush_ms has no BW write in it.
@@ -521,7 +513,6 @@ pub async fn run(
                     &mut epd,
                     fb,
                     prev_fb,
-                    tx_band,
                     refresh_planner.screen_on(),
                     RefreshMode::Full,
                     prev_prestaged,
@@ -621,7 +612,6 @@ pub async fn run(
                             &mut epd,
                             fb,
                             prev_fb,
-                            tx_band,
                             refresh_planner.screen_on(),
                             mode,
                             prev_prestaged,
@@ -940,12 +930,11 @@ fn send_library_event(event: &LibraryEvent) {
 
 /// Draws a reading page that needs the card, in one SD session: one set in
 /// a custom face from the card, or one with images, whose rows stream from
-/// the book's packs through `band`. The band is the panel transfer buffer:
-/// flushes and prestages fill it a band at a time just before sending, so
-/// nothing in it outlives a transfer, and it is idle while a frame draws.
-/// False when the page needs no card, or the session cannot open; the
-/// caller then draws it from RAM, with the built-in face and image
-/// placeholders, and never leaves the previous frame up.
+/// the book's packs through the idle EPUB compressed scratch buffer.
+/// False when the page needs no card, the scratch is loaned to a sync
+/// session, or the session cannot open; the caller then draws it from RAM,
+/// with the built-in face and image placeholders, and never leaves the
+/// previous frame up.
 fn render_reader_from_card(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
@@ -953,11 +942,15 @@ fn render_reader_from_card(
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
-    band: &mut [u8; BAND_BYTES],
+    epub_scratch: Option<&mut ReaderCacheScratch<'static>>,
 ) -> bool {
     if !crate::views::reader_reads_card(request, sd_library) {
         return false;
     }
+    let Some(scratch) = epub_scratch else {
+        return false;
+    };
+    let band = scratch.image_band_mut();
     crate::sd_session::with_root(epd, sd_cs, |root| {
         crate::views::render_reader_from_root(fb, request, sd_library, font_metrics, root, band)
     })

@@ -14,9 +14,9 @@ use embedded_sdmmc::sdcard::CardType;
 use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
 use embedded_sdmmc::{Directory, Mode, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager};
 use esp_hal::gpio::Output;
-use esp_hal::spi::master::{Config as SpiConfig, SpiDmaBus};
+use esp_hal::spi::master::Config as SpiConfig;
 use esp_hal::time::Rate;
-use esp_hal::Async;
+use hal_ext::spi_dma::DirectSpiDmaBus;
 
 /// SD SPI-mode identification must run at 100-400 kHz; data transfer is
 /// specced to 25 MHz. The shared bus otherwise runs at the active panel's
@@ -353,7 +353,7 @@ where
     }
 }
 
-type SdSpi<'a> = SdSpiDevice<'a, SpiDmaBus<'static, Async>, Output<'static>>;
+type SdSpi<'a> = SdSpiDevice<'a, DirectSpiDmaBus<'static>, Output<'static>>;
 
 type SdCardDevice<'a> = CountingDevice<SdCard<SdSpi<'a>, SdDelay>>;
 pub(crate) type SdRoot<'a> = Directory<'a, SdCardDevice<'a>, StaticTime, 8, 8, 1>;
