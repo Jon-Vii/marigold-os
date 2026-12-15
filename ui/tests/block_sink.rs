@@ -257,13 +257,16 @@ fn lay_out_with(body: &str, settings: TypeSettings, images: bool) -> Laid {
             paragraph_has_text: false,
             line_image_height: 0,
             line_unindented: false,
+            suppress_next_indent: false,
             window: line_window::LineWindow::new(&mut line_buf),
         };
+        let mut css_buf = [0u8; proto::epub::CSS_SCRATCH_BYTES];
+        let mut css = proto::epub::CssRules::new(&mut css_buf);
         let mut tokenizer = StreamingXmlTokenizer::new();
         let mut parser = XhtmlBlockStreamParser::new(false);
         let mut parsed = Ok(());
         for chunk in xhtml.as_bytes().chunks(7) {
-            parsed = tokenizer.feed_xhtml_blocks(chunk, &mut parser, None, &mut sink);
+            parsed = tokenizer.feed_xhtml_blocks(chunk, &mut parser, Some(&mut css), &mut sink);
             if parsed.is_err() {
                 break;
             }
@@ -1011,11 +1014,16 @@ fn a_drop_cap_s_first_line_fills_the_measure() {
         "the line is short by {natural}"
     );
     // Justified, its ink reaches the measure as its paragraph's next line
-    // does.
+    // does (accounting for optical hanging punctuation on the next line).
     let (ink, next) = (line_ink_right(&laid, 0), line_ink_right(&laid, 1));
+    let next_overhang = ui::reading::hanging_punctuation_overhang(
+        &laid.blocks()[1].1,
+        TypeSettings::DEFAULT,
+        FontStyle::Regular,
+    );
     assert!(
-        (right - 4..right).contains(&ink) && (ink - next).abs() <= 2,
-        "first line ends at {ink}, the next at {next}, measure {right}"
+        (right - 4..right).contains(&ink) && (ink - (next - next_overhang)).abs() <= 2,
+        "first line ends at {ink}, the next at {next} (overhang {next_overhang}), measure {right}"
     );
     // Left aligned, it keeps its natural spacing.
     let left = TypeSettings {
@@ -1095,4 +1103,95 @@ fn a_long_justified_paragraph_keeps_its_words_through_repairs() {
         })
         .collect();
     assert_eq!(stored, expected);
+}
+
+#[test]
+fn sanitizer_keeps_short_dialogue_inline_labels_and_headings() {
+    let laid = lay_out_with(
+        concat!(
+            r#"<h2>Author</h2>"#,
+            r#"<p><b>Alice</b>: Yes, she said.</p>"#,
+            r#"<p>She spoke <i>English</i> fluently.</p>"#,
+            r#"<p>Credits rolled across the dark screen.</p>"#,
+            r#"<p>Other information arrived by morning post.</p>"#,
+            r#"<p>Credits: Jane Doe</p>"#,
+            r#"<p>Produced by Project Gutenberg Volunteers</p>"#,
+        ),
+        TypeSettings::DEFAULT,
+        false,
+    );
+    let lines = outline(&laid);
+    assert!(lines.iter().any(|l| l.contains("Author")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Alice") && l.contains("Yes, she said.")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("English") && l.contains("fluently")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("Credits rolled")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Other information arrived")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("Jane Doe")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Volunteers")), "{lines:?}");
+}
+
+#[test]
+fn flush_left_opening_paragraphs_and_css_no_indent_and_pre_preserve_layout() {
+    let laid = lay_out_with(
+        concat!(
+            r#"<style>.noid { text-indent: 0; } .sig { text-align: right; }</style>"#,
+            r#"<h1>Chapter One</h1>"#,
+            r#"<p>Opening paragraph after heading.</p>"#,
+            r#"<p>Continuing paragraph gets indent.</p>"#,
+            r#"<p class="noid">Explicit zero indent.</p>"#,
+            r#"<p class="sig">Signed</p>"#,
+            r#"<pre>line1"#,
+            "\n    indented line2",
+            r#"</pre>"#,
+        ),
+        TypeSettings::DEFAULT,
+        false,
+    );
+    let blocks = laid.blocks();
+    let idx = |needle: &str| {
+        blocks
+            .iter()
+            .position(|(_, text)| text.contains(needle))
+            .unwrap_or_else(|| panic!("missing `{needle}` in {blocks:?}"))
+    };
+    let i_open = idx("Opening paragraph");
+    let i_cont = idx("Continuing paragraph");
+    let i_noid = idx("Explicit zero indent");
+    let i_sig = idx("Signed");
+    let i_pre1 = idx("line1");
+    let i_pre2 = idx("indented line2");
+
+    assert_eq!(
+        ui::reading::block_first_line_indent(&*laid.store, i_open),
+        0
+    );
+    assert!(ui::reading::block_first_line_indent(&*laid.store, i_cont) > 0);
+    assert_eq!(
+        ui::reading::block_first_line_indent(&*laid.store, i_noid),
+        0
+    );
+    assert_eq!(blocks[i_sig].0.align, TextAlign::Right);
+    assert_eq!(blocks[i_pre1].0.align, TextAlign::Left);
+    assert_eq!(blocks[i_pre2].0.align, TextAlign::Left);
+    assert!(blocks[i_pre2]
+        .1
+        .starts_with("\u{00A0}\u{00A0}\u{00A0}\u{00A0}"));
 }

@@ -215,10 +215,15 @@ impl MetricCache {
 
     fn resolved_codepoint(face: FontPackFaceRecord, ch: char) -> u16 {
         let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
-        if font_pack_codepoint_index(codepoint)
-            .is_some_and(|index| index < face.metric_count as usize)
-        {
+        let has = |cp: u16| {
+            font_pack_codepoint_index(cp).is_some_and(|index| index < face.metric_count as usize)
+        };
+        if has(codepoint) {
             codepoint
+        } else if let Some(digit) =
+            display::font::superscript_fallback_digit(codepoint).filter(|&d| has(d))
+        {
+            digit
         } else {
             b'?' as u16
         }
@@ -575,6 +580,12 @@ where
                     .min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
+            TextAlign::Right => {
+                let width = font
+                    .styled_ink_width(block.text, settings.size, settings.weight, block.style)
+                    .min(page_box.right - page_box.left);
+                (page_box.right - width).max(page_box.left)
+            }
             TextAlign::Left | TextAlign::Justify => {
                 page_box.x_for(block.record.role) + block.indent
             }
@@ -916,12 +927,15 @@ where
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
         let natural = self.styled_ink_width(text, size, weight, default_style);
-        let space = self.styled_ink_width(" ", size, weight, default_style);
-        let Some(extra) = ui::reading::justify_extra(x, natural, right, gaps, space) else {
+        let space = self
+            .styled_ink_width(" x", size, weight, default_style)
+            .saturating_sub(self.styled_ink_width("x", size, weight, default_style));
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::justify_extra(x, natural, right + overhang, gaps, space)
+        else {
             return self.draw_styled_line(fb, text, size, weight, default_style, x, baseline_y);
         };
-        let per_gap = extra / gaps as i16;
-        let mut remainder = extra % gaps as i16;
+        let mut gap_index = 0usize;
         let mut cursor_x = x;
         let completed = ui::reading::walk_styled_words(text, default_style, |step| {
             let next = match step {
@@ -931,11 +945,9 @@ where
                 ui::reading::StyledWordStep::Gap(style) => self
                     .draw_text(fb, " ", size, weight, style, cursor_x, baseline_y)
                     .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
+                        let step_x =
+                            after_space + ui::reading::justified_gap_extra(extra, gaps, gap_index);
+                        gap_index += 1;
                         step_x
                     }),
             };
@@ -974,6 +986,13 @@ where
                     .inline_ink_width(block.text, size, weight, block.style)
                     .min(page_box.right - page_box.left);
                 let x = ((page_box.left + page_box.right - width) / 2).max(page_box.left);
+                self.draw_inline_styled_line(fb, &line, block.text, block.style, x, draw_image)
+            }
+            TextAlign::Right => {
+                let width = self
+                    .inline_ink_width(block.text, size, weight, block.style)
+                    .min(page_box.right - page_box.left);
+                let x = (page_box.right - width).max(page_box.left);
                 self.draw_inline_styled_line(fb, &line, block.text, block.style, x, draw_image)
             }
             align => {
@@ -1074,11 +1093,12 @@ where
         let (size, weight) = (line.size, line.weight);
         let gaps = ui::reading::justify_gap_count(text);
         let natural = self.inline_ink_width(text, size, weight, default_style);
-        let Some(extra) = ui::reading::justify_inline_extra(x, natural, right, gaps) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::justify_inline_extra(x, natural, right + overhang, gaps)
+        else {
             return self.draw_inline_styled_line(fb, line, text, default_style, x, draw_image);
         };
-        let per_gap = extra / gaps as i16;
-        let mut remainder = extra % gaps as i16;
+        let mut gap_index = 0usize;
         let mut cursor_x = x;
         let completed = ui::reading::walk_styled_words(text, default_style, |step| {
             let next = match step {
@@ -1088,11 +1108,9 @@ where
                 ui::reading::StyledWordStep::Gap(style) => self
                     .draw_text(fb, " ", size, weight, style, cursor_x, line.baseline_y)
                     .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
+                        let step_x =
+                            after_space + ui::reading::justified_gap_extra(extra, gaps, gap_index);
+                        gap_index += 1;
                         step_x
                     }),
             };
@@ -1193,6 +1211,27 @@ where
             previous = Some(drawn);
         }
         Some(fixed_round(cursor_fp))
+    }
+
+    fn hanging_overhang(
+        &mut self,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        default_style: FontStyle,
+    ) -> i16 {
+        let Some((ch, last_style)) = ui::reading::hanging_punctuation_tail(text, default_style)
+        else {
+            return 0;
+        };
+        let Some(face) = custom_face(self.source, size, weight, last_style) else {
+            return 0;
+        };
+        let Some((_, metric)) = self.metric_for_char(face, ch) else {
+            return 0;
+        };
+        let width = fixed_round(metric.advance_fp as i32).max(metric.width as i16);
+        ui::reading::hanging_punctuation_overhang_for_width(ch, width)
     }
 
     fn metric_for_char(&mut self, face: FontPackFaceRecord, ch: char) -> Option<(u16, PackGlyph)> {

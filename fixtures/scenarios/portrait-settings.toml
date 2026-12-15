@@ -25,6 +25,9 @@ button = "Next"
 button = "Next"
 
 [[steps]]
+button = "Next"
+
+[[steps]]
 button = "Confirm"
 
 [[steps]]
@@ -32,6 +35,6 @@ button = "Previous"
 
 [expect]
 view = "Settings"
-selection = 6
+selection = 7
 orientation = "portrait-left"
 last_refresh = "FastClean"

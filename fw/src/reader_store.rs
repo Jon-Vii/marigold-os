@@ -1028,7 +1028,7 @@ impl ReaderStore {
     }
 
     pub(crate) fn page_box(&self) -> ui::reading::PageBox {
-        ui::reading::PageBox::for_portrait(self.portrait)
+        ui::reading::PageBox::for_layout(self.portrait, self.type_settings.margins)
     }
 
     /// Adopt a new reading layout — type settings plus the page box — and

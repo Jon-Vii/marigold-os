@@ -150,6 +150,9 @@ pub(crate) struct LibraryBlockSink<
     /// and its record says it continues a paragraph so the page draws it
     /// so (Project Gutenberg sets such a paragraph `unindent`).
     pub(crate) line_unindented: bool,
+    /// The preceding block (heading, scene break, or blockquote) suppresses
+    /// first-line indent on the next body paragraph.
+    pub(crate) suppress_next_indent: bool,
     /// The words of the last few justified lines, which a line left ragged
     /// or loose takes back to break again.
     pub(crate) window: LineWindow<'a>,
@@ -407,6 +410,7 @@ fn align_code(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -414,6 +418,7 @@ fn align_from_code(code: u8) -> TextAlign {
     match code {
         0 => TextAlign::Left,
         1 => TextAlign::Center,
+        3 => TextAlign::Right,
         _ => TextAlign::Justify,
     }
 }
@@ -555,10 +560,22 @@ where
         self.line_ink.width()
     }
 
+    /// True before any visible text of the current paragraph has been placed.
+    fn at_paragraph_start(&self) -> bool {
+        self.line.is_empty()
+            && (self.library.block_count == 0
+                || self
+                    .library
+                    .block_paragraph_end
+                    .get(self.library.block_count.wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(true))
+    }
+
     /// The line in hand takes the first-line indent: it opens a paragraph,
     /// as it does while no line of its paragraph has flushed (the previous
-    /// block still closes one), unless a drop cap opens it, which stands in
-    /// the indent's place.
+    /// block still closes one), unless a drop cap, heading/break follower,
+    /// or CSS `text-indent: 0` suppresses it.
     fn line_takes_indent(&self) -> bool {
         !self.line_unindented
             && (self.library.block_count == 0
@@ -719,6 +736,18 @@ where
         align: TextAlign,
         paragraph_end: bool,
     ) -> Result<(), XhtmlError> {
+        self.push_block_with_indent(text, role, style, align, paragraph_end, false)
+    }
+
+    fn push_block_with_indent(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        no_indent: bool,
+    ) -> Result<(), XhtmlError> {
         #[cfg(feature = "bench-serial")]
         let _span = build_profile::Span::new(&build_profile::PARAGRAPHS);
         if self.stopped || self.interrupted {
@@ -743,7 +772,7 @@ where
             true => match self.ahead_of_text(text, role, style, align) {
                 Ahead::Text(text) => text,
                 Ahead::PlaceHeld(text, line_align) => {
-                    self.place_pending_inline(role, line_align);
+                    self.place_pending_inline(role, line_align, no_indent);
                     text
                 }
                 Ahead::CommitHeld(text) => {
@@ -762,6 +791,7 @@ where
             role,
             align,
             paragraph_end,
+            no_indent,
             Fragment::Text,
         );
         self.flush_if_full();
@@ -868,7 +898,7 @@ where
                 false => Ahead::CommitHeld(text),
             };
         }
-        if !self.will_place_text(text) {
+        if !self.will_place_text(text, role) {
             return Ahead::Text(text);
         }
         // The alignment the run will take: a typed scene break is centred.
@@ -894,11 +924,12 @@ where
     /// the sanitizer keeps it. Normalized and checked as the line builder
     /// will, on a frame of its own beside the line builder's, not under it.
     #[inline(never)]
-    fn will_place_text(&self, text: &str) -> bool {
+    fn will_place_text(&self, text: &str, role: TextRole) -> bool {
         let mut normalized = String::<MAX_READER_BLOCK_TEXT>::new();
         push_normalized(text, &mut normalized, true);
         trim_trailing_space(&mut normalized);
-        sanitize_preview_block(&mut normalized) && normalized.chars().any(|ch| !ch.is_whitespace())
+        sanitize_preview_block(&mut normalized, role, self.at_paragraph_start())
+            && normalized.chars().any(|ch| !ch.is_whitespace())
     }
 
     /// A paragraph of a book with images ended: images held back since its
@@ -946,7 +977,7 @@ where
         };
         match self.hold_image(shown, alt, floated) {
             Hold::Pending => {}
-            Hold::Inline => self.place_pending_inline(self.line_role, self.line_align),
+            Hold::Inline => self.place_pending_inline(self.line_role, self.line_align, false),
             Hold::Block(shown) => {
                 // No room to hold it: the block it would be.
                 let token = |out: &mut [u8]| {
@@ -1101,11 +1132,16 @@ where
     /// text in italics, and the spacing among them. `role` and `align` are
     /// the paragraph's.
     #[inline(never)]
-    fn place_pending_inline(&mut self, role: TextRole, align: TextAlign) {
+    fn place_pending_inline(&mut self, role: TextRole, align: TextAlign, no_indent: bool) {
         let mut pending = core::mem::take(&mut self.pending);
         // A drop cap starts its word: no space after it.
         let carried = pending.carried;
-        if carried && self.line.is_empty() {
+        if self.line.is_empty()
+            && (carried
+                || (matches!(role, TextRole::Body)
+                    && (no_indent || self.suppress_next_indent)
+                    && self.line_takes_indent()))
+        {
             self.line_unindented = true;
         }
         for (record, text) in pending.iter() {
@@ -1136,6 +1172,7 @@ where
                             role,
                             align,
                             false,
+                            no_indent,
                             Fragment::Alt,
                         );
                     }
@@ -1148,6 +1185,7 @@ where
                         role,
                         align,
                         false,
+                        no_indent,
                         Fragment::Text,
                     );
                 }
@@ -1190,7 +1228,16 @@ where
                 Held::Spacing { role, style, align } => (text, style, role, align),
             };
             self.flush_if_full();
-            push_styled_preview_fragment(self, text, style, role, align, true, Fragment::Text);
+            push_styled_preview_fragment(
+                self,
+                text,
+                style,
+                role,
+                align,
+                true,
+                false,
+                Fragment::Text,
+            );
             self.flush_if_full();
         }
         pending.clear();
@@ -1258,6 +1305,7 @@ where
         }
         self.pages_dirty = true;
         self.hyphen_run = 0;
+        self.suppress_next_indent = false;
         self.flush_if_full();
         true
     }
@@ -1308,6 +1356,7 @@ enum Fragment {
     Alt,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_styled_preview_fragment<
     D,
     T,
@@ -1321,6 +1370,7 @@ fn push_styled_preview_fragment<
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    no_indent: bool,
     fragment: Fragment,
 ) where
     D: embedded_sdmmc::BlockDevice,
@@ -1361,7 +1411,7 @@ fn push_styled_preview_fragment<
     let align = if fragment == Fragment::Alt {
         align
     } else {
-        if !sanitize_preview_block(&mut normalized) {
+        if !sanitize_preview_block(&mut normalized, role, sink.at_paragraph_start()) {
             sink.dropping_paragraph = !paragraph_end;
             sink.pending_space = false;
             return;
@@ -1399,6 +1449,12 @@ fn push_styled_preview_fragment<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
+        if matches!(role, TextRole::Body)
+            && (no_indent || sink.suppress_next_indent)
+            && sink.line_takes_indent()
+        {
+            sink.line_unindented = true;
+        }
     }
 
     // Hyphenation fills justified prose lines; headings, centred and ragged
@@ -2698,6 +2754,10 @@ where
         }
         sink.line_unindented = false;
     }
+    if pushed {
+        sink.suppress_next_indent =
+            ui::reading::suppresses_following_indent(role, align, line.as_str());
+    }
     sink.pages_dirty = true;
     sink.hyphen_run = if sink.line_hyphenated && !paragraph_end {
         sink.hyphen_run.saturating_add(1)
@@ -2888,9 +2948,13 @@ fn is_epub_titlepage_label(text: &str) -> bool {
         || lower.eq("release date")
         || lower.eq("original publication")
         || lower.starts_with("most recently updated")
-        || lower.starts_with("other information")
-        || lower.starts_with("other formats")
-        || lower.starts_with("credits")
+        || lower.eq("other information")
+        || lower.starts_with("other information:")
+        || lower.starts_with("other information and formats")
+        || lower.eq("other formats")
+        || lower.starts_with("other formats:")
+        || lower.eq("credits")
+        || lower.starts_with("credits:")
         || lower.starts_with("produced by")
         || lower.starts_with("transcribed from")
         || lower.starts_with("project gutenberg")
@@ -2900,13 +2964,20 @@ fn is_epub_titlepage_label(text: &str) -> bool {
 /// Out of line: its copy of the block sits on its own frame for the check,
 /// not on the line builder's for the whole of a run's placement.
 #[inline(never)]
-fn sanitize_preview_block<const N: usize>(block: &mut String<N>) -> bool {
+fn sanitize_preview_block<const N: usize>(
+    block: &mut String<N>,
+    role: TextRole,
+    at_paragraph_start: bool,
+) -> bool {
     trim_trailing_space(block);
     trim_leading_space(block);
     if block.is_empty() {
         return false;
     }
-    if is_epub_titlepage_label(block) || contains_gutenberg_metadata(block.as_str()) {
+    let check_titlepage_label = matches!(role, TextRole::Body) && at_paragraph_start;
+    if (check_titlepage_label && is_epub_titlepage_label(block))
+        || contains_gutenberg_metadata(block.as_str())
+    {
         return false;
     }
     if is_decorative_separator(block.as_str()) {
@@ -2918,7 +2989,9 @@ fn sanitize_preview_block<const N: usize>(block: &mut String<N>) -> bool {
             normalize_decorative_separator(block);
             return true;
         }
-        if is_epub_titlepage_label(rest) || contains_gutenberg_metadata(rest) {
+        if (check_titlepage_label && is_epub_titlepage_label(rest))
+            || contains_gutenberg_metadata(rest)
+        {
             return false;
         }
     }

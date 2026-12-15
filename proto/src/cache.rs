@@ -1061,6 +1061,7 @@ fn align_byte(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -1069,6 +1070,7 @@ fn align_from_byte(byte: u8) -> Result<TextAlign, CacheError> {
         0 => Ok(TextAlign::Left),
         1 => Ok(TextAlign::Center),
         2 => Ok(TextAlign::Justify),
+        3 => Ok(TextAlign::Right),
         _ => Err(CacheError::BadLength),
     }
 }

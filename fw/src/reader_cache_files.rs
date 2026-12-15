@@ -89,13 +89,13 @@ fn read_generation_file<
     name: &str,
     magic: [u8; 4],
     payload: &mut [u8],
-) -> Option<u32>
+) -> Option<(u32, usize)>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let len = payload.len();
-    read_generation_file_range(directory, name, magic, len, payload).map(|(gen, _)| gen)
+    read_generation_file_range(directory, name, magic, len, payload)
 }
 
 fn generation_is_newer(candidate: u32, current: u32) -> bool {
@@ -156,13 +156,13 @@ fn read_two_generation<
     names: [&str; 2],
     magic: [u8; 4],
     payload: &mut [u8],
-) -> bool
+) -> Option<usize>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let len = payload.len();
-    read_two_generation_range(directory, names, magic, len, payload).is_some()
+    read_two_generation_range(directory, names, magic, len, payload)
 }
 
 fn write_two_generation<
@@ -188,9 +188,9 @@ where
     let mut scratch = [0u8; DURABLE_MAX_BYTES];
     let max_existing = DURABLE_MAX_BYTES - DURABLE_OVERHEAD;
     let a = read_generation_file_range(directory, names[0], magic, 1, &mut scratch[..max_existing])
-        .map(|(gen, _)| gen);
+        .map(|(gen_num, _)| gen_num);
     let b = read_generation_file_range(directory, names[1], magic, 1, &mut scratch[..max_existing])
-        .map(|(gen, _)| gen);
+        .map(|(gen_num, _)| gen_num);
     let (target, generation) = match (a, b) {
         (Some(a), Some(b)) if generation_is_newer(b, a) => (0, b.wrapping_add(1)),
         (Some(a), Some(_)) => (1, a.wrapping_add(1)),
@@ -218,7 +218,7 @@ where
         magic,
         &mut verify[..payload.len()],
     );
-    if verified == Some(generation) && &verify[..payload.len()] == payload {
+    if verified == Some((generation, payload.len())) && &verify[..payload.len()] == payload {
         Ok(())
     } else {
         Err(())
@@ -383,13 +383,13 @@ where
     let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
     let book = cache.open_dir(key).ok()?;
     let mut bytes = [0u8; POSITION_BYTES];
-    if read_two_generation(
+    if let Some(len) = read_two_generation(
         &book,
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &mut bytes,
     ) {
-        return decode_position(&bytes);
+        return decode_position(&bytes[..len]);
     }
     let file = book.open_file_in_dir(POSITION_FILE, Mode::ReadOnly).ok()?;
     let len = file.read(&mut bytes).ok()?;
@@ -744,8 +744,10 @@ where
 {
     let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let mut bytes = [0u8; hal_ext::nvm::WifiCredentialsRecord::ENCODED_LEN];
-    if read_two_generation(&xteink, WIFI_GENERATIONS, WIFI_DURABLE_MAGIC, &mut bytes) {
-        return hal_ext::nvm::WifiCredentialsRecord::decode(&bytes);
+    if let Some(len) =
+        read_two_generation(&xteink, WIFI_GENERATIONS, WIFI_DURABLE_MAGIC, &mut bytes)
+    {
+        return hal_ext::nvm::WifiCredentialsRecord::decode(&bytes[..len]);
     }
     let file = xteink.open_file_in_dir(WIFI_FILE, Mode::ReadOnly).ok()?;
     let len = file.read(&mut bytes).ok()?;

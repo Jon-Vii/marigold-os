@@ -554,6 +554,11 @@ fn draw_preview_page(fb: &mut Framebuffer, lines: &PreviewLines, page: PageSlice
                     .min(READER_RIGHT_X - READER_LEFT_X);
                 ((WIDTH as i16 - width) / 2).max(READER_LEFT_X)
             }
+            TextAlign::Right => {
+                let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style)
+                    .min(READER_RIGHT_X - READER_LEFT_X);
+                (READER_RIGHT_X - width).max(READER_LEFT_X)
+            }
             TextAlign::Left | TextAlign::Justify => reader_x_for(line.role),
         };
         draw_styled_line(fb, TypeSettings::DEFAULT, &line.text, x, y, line.style);
@@ -1755,6 +1760,7 @@ fn write_shell_preview(
         font_weight: display::font::FontWeight::Normal,
         font_family: display::font::FontFamily::Literata,
         alignment: display::font::Alignment::Justified,
+        margins: display::font::Margins::Narrow,
         custom_font_name: "",
         selection,
         chapter: 2,

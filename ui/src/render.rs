@@ -528,6 +528,31 @@ fn render_chapters(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     finish_working_screen(fb, shell, layout);
 }
 
+const SETTINGS_ROW_STEP: i16 = 40;
+
+/// Rows the Settings index shows at once without colliding with the footer
+/// line on either X4 or X3: 8 in landscape (last baseline 398, well clear of
+/// X4's 456 footer and X3's 504 footer) and 14 in portrait (last baseline 638,
+/// clear of X3's 692 and X4's 700 footer).
+pub const fn settings_visible_rows(portrait: bool) -> usize {
+    if portrait {
+        14
+    } else {
+        8
+    }
+}
+
+/// First visible Settings row index that keeps `selection` on screen.
+pub fn settings_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
+    let rows = settings_visible_rows(portrait);
+    let start = if selection >= rows {
+        selection + 1 - rows
+    } else {
+        0
+    };
+    start.min(total.saturating_sub(rows))
+}
+
 fn render_settings(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     fb.clear(true);
     let layout = shell_layout(shell);
@@ -537,10 +562,7 @@ fn render_settings(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     dash_key(fb, layout, 3, "next", false);
     heading(fb, layout, "Settings");
 
-    // Nine rows must clear the landscape footer line, so the settings
-    // index runs tighter than the Library's ROW_STEP.
-    const SETTINGS_ROW_STEP: i16 = 40;
-    let rows: [(&str, &str); 9] = [
+    let rows: [(&str, &str); 10] = [
         (
             "Typeface",
             font_family_label(shell.font_family, shell.custom_font_name),
@@ -549,20 +571,29 @@ fn render_settings(fb: &mut Framebuffer, shell: &UiShell<'_>) {
         ("Type weight", font_weight_label(shell.font_weight)),
         ("Line spacing", line_spacing_label(shell.line_spacing)),
         ("Alignment", alignment_label(shell.alignment)),
+        ("Margins", margins_label(shell.margins)),
         ("Refresh", refresh_policy_label(shell.refresh_policy)),
         ("Orientation", orientation_label(shell.orientation)),
         ("Front buttons", front_buttons_label(shell.front_pages_left)),
         ("Firmware update", "choose from SD card"),
     ];
-    for (index, (name, value)) in rows.into_iter().enumerate() {
+    let total = rows.len();
+    let selected = (shell.selection as usize).min(total.saturating_sub(1));
+    let visible = settings_visible_rows(layout.portrait);
+    let start = settings_scroll_start(selected, total, layout.portrait);
+    for (offset, &(name, value)) in rows[start..(start + visible).min(total)].iter().enumerate() {
+        let index = start + offset;
         index_row(
             fb,
             layout,
             name,
             value,
-            FIRST_ROW_Y + index as i16 * SETTINGS_ROW_STEP,
-            shell.selection == index as u16,
+            FIRST_ROW_Y + offset as i16 * SETTINGS_ROW_STEP,
+            selected == index,
         );
+    }
+    if total > visible {
+        position_footer(fb, layout, selected + 1, total);
     }
 
     finish_working_screen(fb, shell, layout);
@@ -1358,6 +1389,14 @@ fn alignment_label(alignment: display::font::Alignment) -> &'static str {
     }
 }
 
+fn margins_label(margins: display::font::Margins) -> &'static str {
+    match margins {
+        display::font::Margins::Narrow => "narrow",
+        display::font::Margins::Book => "book",
+        display::font::Margins::Wide => "wide",
+    }
+}
+
 fn font_family_label(family: display::font::FontFamily, custom_name: &str) -> &str {
     match family {
         display::font::FontFamily::Literata => "literata",
@@ -1430,5 +1469,24 @@ mod tests {
         let (first, second) = wrap_title(font, title, 200);
         assert!(measure_text(font, first) <= 200);
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn settings_scrolling_keeps_every_row_visible_in_landscape_and_portrait() {
+        let total = 10usize;
+        let landscape_visible = settings_visible_rows(false);
+        let portrait_visible = settings_visible_rows(true);
+        assert!(landscape_visible >= 6 && landscape_visible < total);
+        assert!(portrait_visible >= total);
+        for sel in 0..total {
+            let start = settings_scroll_start(sel, total, false);
+            assert!(
+                sel >= start && sel < start + landscape_visible,
+                "landscape sel={sel} out of window {start}..{}",
+                start + landscape_visible
+            );
+            assert!(start + landscape_visible <= total);
+            assert_eq!(settings_scroll_start(sel, total, true), 0);
+        }
     }
 }
