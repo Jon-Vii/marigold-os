@@ -1893,6 +1893,50 @@ fn next_typeface(family: FontFamily, custom_index: u8, custom_count: u8) -> (Fon
     }
 }
 
+/// 1S Li-Po open-circuit voltage (mV) to state-of-charge (%) breakpoints for
+/// low-drain e-reader discharge. Monotonic in both voltage and percentage:
+/// flat plateau across 3.70–3.95 V and steeper knees above 4.05 V and below
+/// 3.60 V.
+const LIPO_OCV_POINTS: [(u16, u8); 14] = [
+    (3300, 0),
+    (3450, 3),
+    (3550, 7),
+    (3620, 12),
+    (3680, 20),
+    (3720, 30),
+    (3760, 40),
+    (3800, 50),
+    (3840, 60),
+    (3900, 70),
+    (3970, 80),
+    (4060, 90),
+    (4130, 96),
+    (4200, 100),
+];
+
+/// Estimate 1S Li-Po battery state of charge (`0..=100%`) from pack voltage in
+/// millivolts via piecewise-linear interpolation over [`LIPO_OCV_POINTS`].
+pub fn lipo_battery_percent(battery_mv: u16) -> u8 {
+    if battery_mv <= LIPO_OCV_POINTS[0].0 {
+        return 0;
+    }
+    let last = LIPO_OCV_POINTS[LIPO_OCV_POINTS.len() - 1];
+    if battery_mv >= last.0 {
+        return last.1;
+    }
+    for pair in LIPO_OCV_POINTS.windows(2) {
+        let (v0, p0) = pair[0];
+        let (v1, p1) = pair[1];
+        if battery_mv <= v1 {
+            let span_mv = u32::from(v1 - v0);
+            let offset_mv = u32::from(battery_mv - v0);
+            let span_pct = u32::from(p1 - p0);
+            return p0 + ((offset_mv * span_pct + span_mv / 2) / span_mv) as u8;
+        }
+    }
+    100
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3624,6 +3668,27 @@ mod tests {
         other_book.book_id += 1;
         for changed in [other_page, flipped, heavier, other_book] {
             assert_ne!(changed.reading_page_key(), Some(key));
+        }
+    }
+
+    #[test]
+    fn lipo_ocv_curve_is_clamped_monotonic_and_interpolated() {
+        assert_eq!(lipo_battery_percent(0), 0);
+        assert_eq!(lipo_battery_percent(3300), 0);
+        assert_eq!(lipo_battery_percent(3680), 20);
+        assert_eq!(lipo_battery_percent(3800), 50);
+        assert_eq!(lipo_battery_percent(4060), 90);
+        assert_eq!(lipo_battery_percent(4200), 100);
+        assert_eq!(lipo_battery_percent(4350), 100);
+        // Midpoint between (3720, 30) and (3760, 40) -> 35%.
+        assert_eq!(lipo_battery_percent(3740), 35);
+        // Non-decreasing across the full millivolt sweep.
+        let mut prev = 0;
+        for mv in 3200..=4300 {
+            let pct = lipo_battery_percent(mv);
+            assert!(pct >= prev, "non-monotonic at {mv} mV: {pct} < {prev}");
+            assert!(pct <= 100);
+            prev = pct;
         }
     }
 }

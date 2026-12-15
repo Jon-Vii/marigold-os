@@ -32,7 +32,9 @@ use core::time::Duration;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use esp_hal::peripherals::{GPIO, INTERRUPT_CORE0, IO_MUX, LPWR, SYSTIMER, TIMG0, USB_DEVICE};
-use esp_hal::rtc_cntl::sleep::{GpioWakeupSource, TimerWakeupSource};
+use esp_hal::rtc_cntl::sleep::{
+    GpioWakeupSource, RtcSleepConfig, TimerWakeupSource, RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT,
+};
 use esp_hal::rtc_cntl::Rtc;
 use esp_hal::timer::systimer::{SystemTimer, Unit};
 use portable_atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -64,6 +66,11 @@ pub fn hold(holder: Hold) {
 
 pub fn release(holder: Hold) {
     HOLDS.fetch_and(!(holder as u8), Ordering::SeqCst);
+}
+
+/// Whether a Wi-Fi session currently holds the chip awake.
+pub fn wifi_active() -> bool {
+    HOLDS.load(Ordering::Relaxed) & Hold::Wifi as u8 != 0
 }
 
 /// Standby: the sleep screen is up and the panel is powered down, but the
@@ -280,14 +287,13 @@ fn sleep_once(rtc: &mut Rtc<'_>) -> bool {
     let ticks_before = SystemTimer::unit_value(Unit::Unit0);
     let timer = TimerWakeupSource::new(Duration::from_micros(budget.min(MAX_SLEEP_US)));
     let gpio = GpioWakeupSource::new();
-    // esp-hal's light-sleep defaults drop the chip's memories to their
-    // retention voltage. RAM keeps its contents; the flash cache does not,
-    // so a press that ends a sleep refetches the app's code and starts the
-    // panel's waveform after ~10.2 ms instead of ~6.6 ms awake (measured
-    // November 2026; 5.8 ms with the memories held at full voltage). Full
-    // voltage costs sleep current on every sleep, and 3.6 ms is invisible
-    // next to the ~300 ms waveform, so the defaults stay.
-    rtc.sleep_light(&[&timer, &gpio]);
+    // esp-hal's `sleep_light` defaults leave CK8M forced on/ungated,
+    // `dbg_atten_slp = 0`, and active bandgap/bias current on. Use an explicit
+    // ESP32-C3 light-sleep config while keeping memories in retention voltage
+    // (RAM survives; the flash cache refetches on wake, ~3.6 ms slower than
+    // full voltage, invisible next to the ~300 ms waveform).
+    let config = light_sleep_config();
+    rtc.sleep(&config, &[&timer, &gpio]);
     let rtc_after = rtc_now_us(rtc);
     let ticks_after = SystemTimer::unit_value(Unit::Unit0);
 
@@ -335,6 +341,33 @@ fn sleep_once(rtc: &mut Rtc<'_>) -> bool {
         BUTTON_WAKE.signal(());
     }
     true
+}
+
+/// Light-sleep configuration for the ESP32-C3 (X4).
+///
+/// `Rtc::sleep_light` uses `RtcSleepConfig::default()`, which leaves several
+/// analog/clock domains active during light sleep:
+/// - `int_8m_pd_en = false` forces the 17.5 MHz `CK8M` RC oscillator on and
+///   ungated (`ck8m_force_pu`, `ck8m_force_nogating`), even though
+///   `RTC_SLOW_CLK` runs from the independent 136 kHz `RC_SLOW` oscillator.
+/// - `dbg_atten_slp = 0` disables the LDO voltage drop (ESP-IDF default for
+///   ESP32-C3 light sleep is `5`).
+/// - `bias_sleep_slp = false` and `pd_cur_slp = false` keep the active
+///   bandgap/bias current powered throughout sleep.
+///
+/// `vddsdio_pd_en` is deliberately left `false` (both between page turns and
+/// in standby): `esp-hal 1.1.1`'s `Rtc::sleep` runs from SPI flash rather than
+/// IRAM and performs no flash power-on wait or SPI mode restore on wake, so
+/// cutting `VDD_SPI` in light sleep would fault on the first post-wake
+/// instruction fetch. Deep sleep uses `RtcSleepConfig::deep()`, where
+/// `vddsdio_pd_en = true` is safe because wake re-runs the ROM bootloader.
+fn light_sleep_config() -> RtcSleepConfig {
+    let mut cfg = RtcSleepConfig::default();
+    cfg.set_int_8m_pd_en(true);
+    cfg.set_dbg_atten_slp(RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT);
+    cfg.set_bias_sleep_slp(true);
+    cfg.set_pd_cur_slp(true);
+    cfg
 }
 
 /// The RTC timer in microseconds, fresh. On the C3 a time update latches
