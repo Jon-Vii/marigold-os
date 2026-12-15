@@ -38,6 +38,11 @@ const PROGRESS_RETRY_SECS: u64 = 30;
 /// open book is prepared. Steps give way to a press anyway; the wait keeps
 /// a quick run of page turns from paying for one that was just started.
 const IDLE_PREPARATION_DELAY: Duration = Duration::from_millis(2000);
+/// How long after the last refresh settles before powering down the panel's
+/// analog booster / clock while idle (X4 SSD1677; no-op on X3). Long enough
+/// that rapid page turns stay warm with zero overhead, short enough that
+/// resting on a page cuts the booster's continuous draw without deep sleep.
+const IDLE_BOOSTER_POWER_DOWN_DELAY: Duration = Duration::from_secs(6);
 
 static EPUB_TAIL: ConstStaticCell<[u8; READER_TAIL_SCRATCH]> =
     ConstStaticCell::new([0; READER_TAIL_SCRATCH]);
@@ -172,6 +177,9 @@ pub async fn run(
     // The page a Next press is expected to ask for, drawn into `fb` and BW
     // RAM while the reader reads (see `crate::next_page`).
     let mut next_page = NextPage::new();
+    // Deadline to power down the panel's analog booster while idle (X4 only;
+    // `display_flush::booster_on()` stays false on X3).
+    let mut panel_idle_at: Option<Instant> = None;
     loop {
         let idle_at = idle
             .target(
@@ -181,11 +189,23 @@ pub async fn run(
                 &sync_session,
             )
             .map(|_| idle.at);
-        let wake = match (progress.deadline(), idle_at) {
-            (Some(progress_at), Some(idle_at)) => Some(progress_at.min(idle_at)),
-            (progress_at, idle_at) => progress_at.or(idle_at),
-        };
         let stage_due = next_page.due(idle_at.is_some());
+        let panel_idle_due = if panel_ready
+            && refresh_planner.screen_on()
+            && display_flush::booster_on()
+            && !sync_session.active()
+            && pending_reader.is_none()
+            && idle_at.is_none()
+            && !stage_due
+        {
+            panel_idle_at
+        } else {
+            None
+        };
+        let wake = [progress.deadline(), idle_at, panel_idle_due]
+            .into_iter()
+            .flatten()
+            .min();
         // Queued commands go first; a reader continuation or a page to
         // stage runs once a millisecond passes without one.
         let incoming = if pending_reader.is_some() || stage_due {
@@ -259,6 +279,14 @@ pub async fn run(
                     prev_prestaged = false;
                 }
                 crate::stack_probe::report("stage");
+            } else if panel_idle_due.is_some_and(|at| at <= now)
+                && DISPLAY_COMMANDS.is_empty()
+                && STORAGE_COMMANDS.is_empty()
+            {
+                if let Err(error) = display_flush::power_down_idle(&mut epd).await {
+                    esp_println::println!("display: idle power-down failed: {:?}", error);
+                }
+                panel_idle_at = None;
             }
             continue;
         };
@@ -392,6 +420,8 @@ pub async fn run(
                     shown_has_images = has_images;
                     let flush_ms = flush_start.elapsed().as_millis();
                     refresh_planner.record_render(request, mode);
+                    panel_idle_at = display_flush::booster_on()
+                        .then(|| Instant::now() + IDLE_BOOSTER_POWER_DOWN_DELAY);
                     last_reader_render_ready = request.view == AppView::Reading
                         && ReaderSource::from_book_id(request.book_id)
                             .sd_index()
@@ -549,6 +579,7 @@ pub async fn run(
                 prev_prestaged = false;
                 let panel_slept = display_flush::sleep_panel(&mut epd).await.is_ok();
                 panel_ready = false;
+                panel_idle_at = None;
                 let ok = panel_slept && sleep_frame_settled;
                 crate::wake_mark::set(ok.then_some(sleep_screen));
                 if ok {
@@ -631,6 +662,8 @@ pub async fn run(
                         .is_ok()
                         {
                             refresh_planner.record_loading_plate(loading_request, mode);
+                            panel_idle_at = display_flush::booster_on()
+                                .then(|| Instant::now() + IDLE_BOOSTER_POWER_DOWN_DELAY);
                             last_reader_render_ready = false;
                             prev_fb.copy_from(fb);
                             prev_prestaged = false;
