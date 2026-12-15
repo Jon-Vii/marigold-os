@@ -242,19 +242,24 @@ reads it again. The X3 skips standby, and light sleep, as described next.
 
 Between page turns the chip light-sleeps (`fw::light_sleep`). esp-rtos runs an
 idle hook whenever no thread is ready; ours sleeps until the next timer is due
-instead of waiting with `wfi` at 160 MHz. Resting on a page, the chip is
-asleep about 97.7% of the time (measured on an X4 with the 15 ms button poll),
-which by the datasheet's figures is about 1 mA instead of about 20. On an X4
-turning a page every 30 s off USB, the battery voltage fell 3 to 7 times
-slower with light sleep on than in the phases with it off before and after.
-RAM, registers and pad states survive; the clocks stop. A task with hardware
-work in flight holds the chip awake: the display task everywhere except its
-wait for the next command, the input task while it samples, a Wi-Fi session
-from start to reset, and the X3 gauge during an I2C read. Light sleep also
-stops the systimer behind `Instant::now()` and the TIMG0 alarm esp-rtos wakes
-on, so each sleep runs to that alarm's deadline, moves the systimer forward by
-the time the RTC clock counted, and fires the alarm at once; every embassy
-timer keeps wall-clock time.
+instead of waiting with `wfi` at 160 MHz, using an explicit ESP32-C3
+`RtcSleepConfig` (`int_8m_pd_en`, `dbg_atten_slp = 5`, `bias_sleep_slp`, and
+`pd_cur_slp`; `vddsdio_pd_en` stays off because `esp-hal`'s sleep entry/exit
+runs from flash). Resting on a page, the chip is asleep over 97% of the time
+(measured on an X4 with the 15 ms button poll). RAM, registers and pad states
+survive; the clocks stop. A task with hardware work in flight holds the chip
+awake: the display task everywhere except its wait for the next command, the
+input task while it samples, a Wi-Fi session from start to reset, and the X3
+gauge during an I2C read. The input task gates `APB_SARADC.CTRL.XPD_SAR_FORCE`
+around each burst (falling back to hardware FSM control during Wi-Fi), runs its
+2-channel ladder poll synchronously from IRAM on X4, and samples the X4 battery
+ADC every 30 s rather than on every poll. Before entering deep sleep on the X4,
+`tasks::power::isolate_x4_digital_gpios` disables input buffers, pulls, and
+outputs on non-flash, non-USB, non-wake board pads. Light sleep also stops the
+systimer behind `Instant::now()` and the TIMG0 alarm esp-rtos wakes on, so each
+sleep runs to that alarm's deadline, moves the systimer forward by the time the
+RTC clock counted, and fires the alarm at once; every embassy timer keeps
+wall-clock time.
 
 All of this is on the X4 only. On an X3 the RTC timer alarm never ends a
 light sleep (it fires while the chip is awake, and a sleep waiting on it
@@ -474,51 +479,48 @@ input waits to be handled.
 
 The display task (`fw::next_page`) stages the page when it belongs to the
 loaded book, is resident in the store in the layout the request names, and
-draws from RAM: no images on it and not the custom face from the card, both
-of which draw inside an SD session. It draws the page into the framebuffer,
-the frame on screen staying in the previous-frame buffer and plane, and
-writes it to the new-frame plane (`display_flush::stage_frame`). When the
-press's render arrives for the same frame, the task skips the draw and the
-plane write and starts the refresh (`display_flush::flush_staged`). Full
-and FastClean refreshes write their planes from the framebuffer as always,
-and it holds the staged page, so every mode works. On the X4 that is RED
-RAM. On the X3 the UC8253 step plan picks the refresh
-(`display::epd::uc8253::flush_plan`): a staged Fast turn is only the bank
-load and the refresh, or also the DTM1 write when DTM1 wasn't prestaged,
-while FastClean, Full, and an unpowered Fast promoted to FastClean write
-DTM2 themselves. Staging DTM2 ends with DATA_STOP, as the init sequence's
-DTM2 fill does, since idle time and SD traffic come before the refresh. The
-emulator's UC8253 model runs the same plans and refuses a refresh with no
-DTM2 write since the last one.
+has no images on it (both built-in faces and SD custom fonts stage). It draws
+the page into the framebuffer, the frame on screen staying in the previous-frame
+buffer and plane, and writes it to the new-frame plane directly through the SPI
+DMA TX buffer (`DirectSpiDmaBus::write_in_place`, `display_flush::stage_frame`,
+eliminating a second 8 KB band copy). When the press's render arrives for the
+same frame, the task skips the draw and the plane write and starts the refresh
+(`display_flush::flush_staged`). Full and FastClean refreshes write their planes
+from the framebuffer as always, and it holds the staged page, so every mode
+works. On the X4 that is RED RAM. On the X3 the UC8253 step plan picks the
+refresh (`display::epd::uc8253::flush_plan`): a staged Fast turn is only the
+bank load and the refresh, or also the DTM1 write when DTM1 wasn't prestaged,
+while FastClean, Full, and an unpowered Fast promoted to FastClean write DTM2
+themselves. Staging DTM2 ends with DATA_STOP, as the init sequence's DTM2 fill
+does, since idle time and SD traffic come before the refresh. The emulator's
+UC8253 model runs the same plans and refuses a refresh with no DTM2 write since
+the last one.
 
 "The same frame" is a key with two halves. `app_core::ReadingPageKey` holds
 the request fields a reading page reads: the book, the page, the
 orientation, and the type settings. Whole requests never match, since each
 also carries the press's own sample (button, raw ADC values, battery) and
 fields only other views or the refresh planner read. The other half is
-`ReaderStore::fingerprint`, a 64-bit digest of every field of the reader
-store, derived through `Hash` so that a new field is covered once it
-compiles. It is taken when the page is staged and again when the render
-arrives, after that render's own window loads. Any store change in between,
-from idle preparation, an image decode, a catalog or chapter load, a
-relayout, or another book, makes the staged page a miss, and the render
-draws as before. Nothing has to remember to invalidate it. A change confined
-to one word of the store always changes the digest; wider changes collide
-with odds near 2^-64. The framebuffer and the new-frame plane are otherwise
-written only by renders, the loading plate, and the sleep screen, and each
-of them drops the staged page.
+`ReaderStore::page_fingerprint(page)`, a 64-bit digest covering every store
+field read by that page's body, footer, and active custom font while ignoring
+unrelated trailing spines. It is taken when the page is staged and again when
+the render arrives, after that render's own window loads. Any store change
+affecting that page makes the staged page a miss, and the render draws as
+before, while background preparation of later spines leaves the staged page
+valid. The framebuffer and the new-frame plane are otherwise written only by
+renders, the loading plate, and the sleep screen, and each of them drops the
+staged page.
 
 Staging doesn't hold up a press. It starts only when no command is queued,
 and gives way to any press counted since the prediction: the draw checks
 before each line and the plane write before each band, so a press is handled
 within a line's draw, one band's transfer, or one store fingerprint of when
 it would have been otherwise. The input task runs at interrupt priority, so
-the count moves even while the draw holds the thread executor. Idle
-preparation changes the store, so after each idle step the staged page is
-checked against it and dropped if the store moved. A press during
-preparation then finds nothing staged and pays nothing for the check. The
-page is drawn again once preparation has nothing left to do, not after
-every step. Sleep drops it, and a sync session stages nothing.
+the count moves even while the draw holds the thread executor. After each idle
+preparation step the staged page is checked against `page_fingerprint` and
+dropped only if that page's inputs moved, so staged turns stay active even
+while a newly opened book prepares in the background. Sleep drops it, and a
+sync session stages nothing.
 
 A turn to a staged page logs `staged=true stage=hit` in its `bench: render`
 line; `layout_ms` is then only the check and `flush_ms` holds no plane
@@ -582,26 +584,36 @@ Chapters, and the host preview tool:
   slots. A spine longer than `MAX_SPINE_ITEMS` (1,024), or one whose hrefs
   exhaust the arena, marks the package `spine_truncated`, and the book's last
   page says it was cut short.
-- `xhtml_blocks_to_sink` with `TextRole`, `FontStyle`, and `TextAlign`, the
-  single XHTML extraction path feeding bounded block records. Images reach
-  the sink through `XhtmlBlockSink::push_image` as raw `src`/`alt` slices
-  (and, for a sink that asks, the first `<image>` of each `<svg>`); the
-  default pushes the alt-text placeholder. The parser ends the paragraph
-  before an `<img>` unless the sink `wants_inline_images`. In that case it
-  ends only the open run, the image belongs to the paragraph, and an image in
-  a left-floated block goes to `push_floated_image`.
+- `xhtml_blocks_to_sink` with `TextRole`, `FontStyle`, `TextAlign` (including
+  `Right`), and streaming CSS (`CssStreamParser` + 4 KB rule table carved
+  transiently from idle XHTML scratch, cached across spines by stylesheet hash),
+  the single XHTML extraction path feeding bounded block records. Both linked
+  `<link rel="stylesheet">` files and inline `<style>` / `style="..."` rules
+  drive alignment, bold/italic, hidden subtrees (`display: none`), flush-left
+  paragraphs (`text-indent: 0`), margin scene breaks, and `white-space: pre`;
+  `<pre>` preserves newlines and indentation, `<cite>` italicises, and `<sup>`
+  digits convert to Unicode superscripts (`⁰¹²³⁴⁵⁶⁷⁸⁹`, with raised-digit
+  fallback). Images reach the sink through `XhtmlBlockSink::push_image` as raw
+  `src`/`alt` slices (and, for a sink that asks, the first `<image>` of each
+  `<svg>`); the default pushes the alt-text placeholder. The parser ends the
+  paragraph before an `<img>` unless the sink `wants_inline_images`. In that
+  case it ends only the open run, the image belongs to the paragraph, and an
+  image in a left-floated block goes to `push_floated_image`.
 - `proto::image` for images in books:
   - `path` resolves an image `src` against its chapter's ZIP path and hashes
     it.
-  - `index` owns the per-book `IMAGES.BIN` format (entries from the ZIP
+  - `index` owns the per-book `IMAGES.BIN` format (v3: entries from the ZIP
     central directory, sorted by path hash, with probed and decoded state
     filled in place).
   - `token` is the text an image block stores, and the 15-byte token (U+FFFC,
     slot, width, height) a line carries for each image inside it.
   - `pack` is the record a decoded image keeps in its orientation's pack.
   - `png` and `jpeg` decode an image, fed in pieces of any size, to gray rows
-    at the size layout fitted (`jpeg` at a reduced DCT scale where that still
-    covers it, luma only).
+    at the size layout fitted (`jpeg` supports both baseline and progressive
+    `SOF2` via buffered multi-scan decoding in idle OPF scratch or streaming
+    1/8-scale DC decode for large covers, luma only), then `dither` applies a
+    256-byte flash perceptual tone-curve LUT, a mild 3-tap horizontal unsharp
+    pass, and serpentine Atkinson dithering (reusing the 2-row error scratch).
 
   An image block is a `BlockRecord` whose `image_height` (the record's last
   two bytes, zero in caches before v28) is non-zero and under
@@ -668,13 +680,18 @@ fall from 6.9 to 4.2 in a thousand at the default type (portrait 102 to
 (9 KB) is the idle tail of the XHTML window while a spine streams.
 
 All of this applies to text the book sets justified, which is the body
-default. The Alignment setting's Left choice turns that text left-aligned
-before the line builder sees it (`ui::reading::effective_align`). The text then
-keeps words whole, draws at natural spacing, and builds without the pattern
-lookups. Centred text keeps its own alignment either way. Alignment is part of
-the reader layout config (bit 15, zero for justified), so switching it
-rebuilds books, and caches built before the setting existed stay valid under
-Justified.
+default. Justified lines distribute remainder pixels evenly (centered
+Bresenham) and apply right-margin optical hanging punctuation for trailing
+hyphens, periods, commas, and closing quotes. `PageCursor::next_page` applies a
+stateless 1-pass lookahead for widow/orphan avoidance and keep-with-next
+(headings and image captions), and opening body paragraphs after headings,
+scene breaks, or blockquotes start flush left. The Alignment setting's Left
+choice turns justified text left-aligned before the line builder sees it
+(`ui::reading::effective_align`), keeping words whole and skipping pattern
+lookups. Centred and right-aligned text keep their own alignment either way.
+Alignment and `Margins` (`Narrow`, `Book`, `Wide`) are packed into
+`reader_layout_config` (`READER_LAYOUT_VERSION = 27`), so changing either
+rebuilds books cleanly.
 
 The firmware still ships one built-in catalog entry as a fallback. The board
 I/O task owns the shared SPI bus while it scans FAT16/FAT32 microSD cards for
@@ -961,10 +978,9 @@ decoded for the orientation, its pack record's header. It draws a record only
 if the record is the image the page names, no larger than the rect layout
 reserved, and lies inside the pack. (A block whose image is also shown inside a
 line draws its smaller decode centred.) An inline image that can't be drawn
-shows the outline of its rect. The rows stream from the card a band at a time
-through the panel transfer band into `Framebuffer::blit`, never reading past
-the record. Only panel transfers fill that band, so it is idle while a frame
-draws. Anything else draws the alt-text placeholder. A card error part way
+shows the outline of its rect. The rows stream from the card a band at a time through the idle compressed
+EPUB scratch (`ReaderCacheScratch::image_band_mut`) into `Framebuffer::blit`,
+never reading past the record. Anything else draws the alt-text placeholder. A card error part way
 through clears the rows drawn, and the page's later images draw placeholders
 without reading. If the session can't open, the page is drawn from RAM with
 placeholders and is never left showing the previous frame. Each page that
@@ -1053,20 +1069,19 @@ scratch-buffer limits never truncate chapter content. The global state record
 still read) stores the encoded `AppStateRecord`. Records from version 2 on
 include the SD source size and path-derived hash, so boot restore can map
 saved progress back onto the scanned SD catalog instead of trusting a volatile
-list index. The current version 4 also persists the type settings (size,
-spacing, weight, and family) and the front-button order.
+list index. The current version 6 (`48` bytes, backward-compatible with V1–V5)
+also persists the type settings (size, spacing, weight, family, alignment,
+margins), front-button order, and the active 8-byte custom font pack identity.
 
-`COVER.BIN` is an optional Home-cover sidecar for the same cache key. It stores
-a tiny header followed by a 202x303, 1-bit, row-packed bitmap matching the Dock
-Clean cover slot. Firmware still loads a valid record into the reader store as
-flat DOD data, but the current Home title page doesn't draw it. The host
-preview tool can generate the sidecar from EPUB JPEG/PNG covers with
-`--cover-bin`, or write it directly to a mounted SD cache path with
-`--sd-root`.
+`COVER.BIN` is an optional Home-cover sidecar format kept in `proto::cache`
+for `tools/preview` (`--cover-bin` / `--sd-root`). Firmware does not allocate
+a resident cover buffer in `ReaderStore`.
 
 Reading and chapter navigation typography use generated bitmap assets for two
-OFL faces, Literata (the default) and Merriweather, plus an optional SD-card
-custom font pack (`docs/CUSTOM_FONTS.md`). `tools/generate_literata.py`
+OFL faces, Literata (the default) and Merriweather, plus up to 8 optional
+SD-card custom font packs under `/XTEINK/FONTS/*.FNT` (`docs/CUSTOM_FONTS.md`,
+with persistent 6 KiB / 128-slot LRU bitmap caching in `FONT_BITMAPS` and
+resident kerning tables). `tools/generate_literata.py`
 downloads the Literata TTFs and emits glyph metrics and bitmaps for Regular,
 Italic, Bold, and BoldItalic, covering the ranges in its `RANGES` table: Basic
 Latin, Latin-1, Latin Extended-A/B and Additional, Greek, Cyrillic, general
@@ -1209,9 +1224,10 @@ Each e-reader surface is explicit app state:
 - `Chapters`: selects a chapter within the current book.
 - `Wireless`: the wireless session's connect/forget, onboarding, and shelf
   status screen.
-- `Settings`: cycles typeface, font size, type weight, line spacing,
-  alignment, refresh policy, orientation, and front-button order, and opens
-  `FirmwareUpdate`, the SD firmware picker.
+- `Settings`: scrollable list cycling typeface (including up to 8 SD `.FNT`
+  packs), font size, type weight, line spacing, alignment, margins, refresh
+  policy, orientation, and front-button order, and opening `FirmwareUpdate`,
+  the SD firmware picker.
 
 Landscape is the default hold. The X4 is held that way for its side page
 buttons, and `Home`, `Library`, and `Settings` share the reading posture. The
@@ -1221,9 +1237,9 @@ page: the current book's title, author, a progress rule, and the chapter name,
 with the key labels for Continue, Library, Wireless, and Settings beside it.
 Reading mode is full bleed, and the page-in-chapter counter is its only
 resident furniture. Home shows a small battery percentage because it is a
-status surface. On the X4, GPIO0 is sampled as the current rough battery
-source, assuming a 2:1 divider and a simple 3300-4200 mV LiPo percentage
-curve. The X3 reads state of charge from its BQ27220 gauge.
+status surface. On the X4, GPIO0 is sampled every 30 s through a 2:1 divider,
+median-of-5 + EMA filtered, and mapped via a 14-point 1S Li-Po OCV lookup
+table. The X3 reads state of charge from its BQ27220 gauge.
 
 A reader who falls asleep on a page wakes on it. From standby the app state
 is whole and the Reading view is painted again. After deep sleep the wake
@@ -1296,12 +1312,12 @@ is still read). There is no flash copy.
 
 | | |
 |---|---|
-| Page turn | about 350 ms end-to-end above 20 C (300 ms of it the waveform); 473 ms on the OTP waveform below 15 C |
+| Page turn | about 322 ms median above 20 C when staged (300 ms of it the waveform); 473 ms on the OTP waveform below 15 C |
 | Wake from sleep | one flicker, ~1.5 s |
 | Cold-boot full refresh | 3.5 s |
 | Reopen a cached book | tens of milliseconds |
 | RAM | 400 KB SRAM, no PSRAM |
-| Main stack | linked region about 44.5 KB on X4 (35.9 KB on X3); the link fails below 27 KB (`fw/build.rs`) |
+| Main stack | linked region about 46.6 KB on X4 (40.9 KB on X3); the link fails below 27 KB (`fw/build.rs`) |
 | Framebuffers | two (current + previous frame), 48 KB each on X4, 1 bit per pixel |
 
 ## Bring-up checklist
