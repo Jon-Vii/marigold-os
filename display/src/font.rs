@@ -111,7 +111,7 @@ pub const KERNING_CODEPOINTS: [u16; 102] = {
 pub const KERN_ROWS: usize = KERNING_CODEPOINTS.len() + 1;
 
 #[inline]
-fn kerning_index(codepoint: u16) -> Option<usize> {
+pub fn kerning_index(codepoint: u16) -> Option<usize> {
     Some(match codepoint {
         0x20..=0x7E => (codepoint - 0x20) as usize,
         0x2013 => 95,

@@ -1,18 +1,19 @@
 # Custom fonts
 
-MarigoldOS supports one optional custom reader typeface. You can't copy a raw
-TTF or OTF file to the device. The font has to be converted into MarigoldOS'
-bounded `CUSTOM.FNT` format first.
+MarigoldOS supports up to 8 optional custom reader typefaces on the SD card.
+You can't copy a raw TTF or OTF file to the device. Each font family has to be
+converted into MarigoldOS' bounded `.FNT` (`X4FT`) format first.
 
-Once a valid custom font pack is installed, Settings lists it as another
-Typeface choice, under the display name stored in the pack. Without a valid
-pack, Settings looks the same as before.
+Once one or more valid `.FNT` font packs are installed under `/XTEINK/FONTS/`,
+Settings cycles through Literata, Merriweather, and every installed custom
+typeface by the display name stored in each pack. Without any valid packs,
+Settings looks the same as before.
 
-## Install a custom font
+## Install custom fonts
 
 1. Pick the font files you want to use. You need a regular TTF/OTF face;
    italic, bold, and bold italic faces are optional.
-2. Build `CUSTOM.FNT` from a checkout of this repo:
+2. Build a `.FNT` pack from a checkout of this repo:
 
    ```sh
    uv run --script tools/build_font_pack.py build \
@@ -21,7 +22,7 @@ pack, Settings looks the same as before.
      --bold path/to/Bold.ttf \
      --bold-italic path/to/BoldItalic.ttf \
      --name "My Typeface" \
-     --out CUSTOM.FNT
+     --out MYFONT.FNT
    ```
 
    For a regular-only font:
@@ -30,30 +31,40 @@ pack, Settings looks the same as before.
    uv run --script tools/build_font_pack.py build \
      --regular path/to/Regular.ttf \
      --name "My Typeface" \
-     --out CUSTOM.FNT
+     --out MYFONT.FNT
    ```
+
+   By default, upright faces rasterize at coverage threshold `128`, while
+   supplied italic and bold-italic faces rasterize at `104` (matching built-in
+   Literata italics so thin slanted stems don't break into 1-px hairlines).
+   Override either with `--threshold` or `--italic-threshold` (`0..=255`).
 
    The converter runs through [uv](https://docs.astral.sh/uv/). The script
    declares its own pinned Pillow, which `uv run --script` fetches the first
    time you run it, so you don't need a virtualenv or `pip install`. On macOS
    and Linux you can also run `tools/build_font_pack.py` directly.
-3. Copy the generated file to the SD card:
+3. Copy one or more `.FNT` files to the SD card:
 
    ```text
    /XTEINK/FONTS/CUSTOM.FNT
+   /XTEINK/FONTS/BOOKERLY.FNT
+   /XTEINK/FONTS/CHARTER.FNT
    ```
 
-   Create the `XTEINK/FONTS` directories if they do not exist.
+   Create the `XTEINK/FONTS` directories if they do not exist. A lone
+   `/XTEINK/FONTS/CUSTOM.FNT` continues to work identically.
 4. Eject the SD card, insert it into the reader, and reboot.
-5. Open Settings and choose the custom typeface by name.
+5. Open Settings and cycle Typeface to pick any installed custom typeface by
+   name.
 
-If you replace `CUSTOM.FNT` with a different font, books may rebuild their
-page cache the next time you open them. Font metrics affect line breaks and
-page counts, so this is expected.
+If you replace a `.FNT` pack with a different font or switch between two custom
+fonts, books rebuild their page cache the next time you open them. Font metrics
+and kerning affect line breaks and page counts, so this is expected.
 
 ## Current limits
 
-- There is one custom slot: `/XTEINK/FONTS/CUSTOM.FNT`.
+- Up to 8 valid `.FNT` packs in `/XTEINK/FONTS/` are loaded (sorted
+  deterministically by display name).
 - Raw `.ttf` and `.otf` files on the SD card are ignored.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Only install fonts you have the right to use.
@@ -62,10 +73,9 @@ page counts, so this is expected.
 
 ## Developer compile-in path
 
-Firmware developers can also compile the same custom pack into a firmware
-build. That's useful for experiments, demos, or hardware batches that should
-ship with a specific custom typeface without depending on a file on the SD
-card.
+Firmware developers can also compile a custom pack into a firmware build.
+That's useful for experiments, demos, or hardware batches that should ship with
+a specific custom typeface without depending on a file on the SD card.
 
 ```sh
 uv run --script tools/build_font_pack.py build \
@@ -86,7 +96,7 @@ tools/cargo.sh build --release --features builtin-custom-font
 In normal builds `display/src/custom_generated.rs` is a tracked placeholder,
 there so workspace tooling can resolve the optional module. Replace it with the
 generated file before you enable `builtin-custom-font`. With the feature on, the
-compiled-in custom font takes precedence over `CUSTOM.FNT` on the SD card.
+compiled-in custom font takes precedence over `.FNT` packs on the SD card.
 
 `font_pack_to_rust.py` writes the pack into the same compact tables as the
 built-in faces (see `display::font::BitmapFont`). A pack doesn't record which

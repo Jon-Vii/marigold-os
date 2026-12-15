@@ -450,6 +450,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: 5,
             type_settings: next.type_settings(),
+            custom_font_index: next.custom_font_index,
             portrait: app_core::is_portrait(next.orientation),
         });
     }
@@ -462,6 +463,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: next.page.saturating_add(5).min(u16::MAX as u32) as u16,
             type_settings: next.type_settings(),
+            custom_font_index: next.custom_font_index,
             portrait: app_core::is_portrait(next.orientation),
         });
     }

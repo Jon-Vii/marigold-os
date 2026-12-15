@@ -464,6 +464,7 @@ pub(crate) struct CustomLineInkCursor {
     right: i16,
     settings: TypeSettings,
     style: FontStyle,
+    previous: Option<u16>,
 }
 
 impl CustomLineInkCursor {
@@ -473,12 +474,12 @@ impl CustomLineInkCursor {
             right: 0,
             settings,
             style: default_style,
+            previous: None,
         }
     }
 
-    fn reset_pair(&mut self) {}
-
-    fn push_metric(&mut self, metric: display::font::GlyphMetric) {
+    fn push_metric(&mut self, kern_fp: i16, metric: display::font::GlyphMetric) {
+        self.advance_fp += kern_fp as i32;
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
@@ -494,6 +495,7 @@ impl CustomLineInkCursor {
         let left = fixed_round(self.advance_fp);
         self.right = self.right.max(left.saturating_add(width as i16));
         self.advance_fp += i32::from(width) << 4;
+        self.previous = None;
     }
 
     fn push_piece(&mut self, join_fp: i32, piece: &InkPiece, style: FontStyle) {
@@ -501,6 +503,7 @@ impl CustomLineInkCursor {
         self.right = self.right.max(piece.right(end));
         self.advance_fp = end;
         self.style = style;
+        self.previous = piece.last;
     }
 
     fn width(&self) -> i16 {
@@ -522,6 +525,7 @@ where
         match &mut self.line_ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
+                let mut previous = cursor.previous;
                 crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
@@ -529,19 +533,20 @@ where
                     cursor.settings.size,
                     cursor.settings.weight,
                     cursor.style,
+                    &mut previous,
                     text,
-                    |style, metric| {
+                    |style, _, kern_fp, metric| {
                         if cursor.style != style {
-                            cursor.reset_pair();
                             cursor.style = style;
                         }
                         if let Some(metric) = metric {
-                            cursor.push_metric(metric);
+                            cursor.push_metric(kern_fp, metric);
                         } else {
                             cursor.push_fallback();
                         }
                     },
                 );
+                cursor.previous = previous;
             }
         }
     }
@@ -1695,11 +1700,11 @@ fn push_window_piece<
     let restyle = (style != sink.line_style).then_some(style);
     let (piece, join) = match &mut sink.line_ink {
         LineInkCursor::BuiltIn(cursor) => cursor.push_word(space, restyle, text),
-        LineInkCursor::Custom(_) => {
+        LineInkCursor::Custom(cursor) => {
+            let previous = (sink.line_style, cursor.previous);
             let mut measure =
                 SinkMeasure::new(sink.root, sink.library, sink.font_metrics, sink.hyphenation);
             let piece = measure.piece(text, style, false);
-            let previous = (sink.line_style, None);
             let join = match line_was_empty {
                 true => 0,
                 false => measure.join(previous, space, style, piece.first),
@@ -2404,6 +2409,7 @@ where
         match ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
+                let mut previous = cursor.previous;
                 crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
@@ -2411,19 +2417,20 @@ where
                     cursor.settings.size,
                     cursor.settings.weight,
                     cursor.style,
+                    &mut previous,
                     text,
-                    |style, metric| {
+                    |style, _, kern_fp, metric| {
                         if cursor.style != style {
-                            cursor.reset_pair();
                             cursor.style = style;
                         }
                         if let Some(metric) = metric {
-                            cursor.push_metric(metric);
+                            cursor.push_metric(kern_fp, metric);
                         } else {
                             cursor.push_fallback();
                         }
                     },
                 );
+                cursor.previous = previous;
             }
         }
     }
@@ -2491,6 +2498,7 @@ where
         let started = Instant::now();
         let mut piece = InkPiece::default();
         if self.custom {
+            let mut previous = None;
             for run in text.split(SOFT_HYPHEN).chain(hyphen.then_some("-")) {
                 crate::custom_font::for_each_metric(
                     self.root,
@@ -2499,9 +2507,10 @@ where
                     self.settings.size,
                     self.settings.weight,
                     style,
+                    &mut previous,
                     run,
-                    |_, metric| match metric {
-                        Some(metric) => piece.push_metric(&metric),
+                    |_, drawn, kern_fp, metric| match metric {
+                        Some(metric) => piece.push_kerned_metric(drawn, kern_fp, &metric),
                         None => piece.push_fallback(),
                     },
                 );
@@ -2531,14 +2540,45 @@ where
         if !self.custom {
             return InkPiece::join_fp(self.settings, previous_style, previous, space, style, first);
         }
-        if !space {
-            return 0;
+        let mut join = 0;
+        let mut left = previous;
+        if space {
+            if let Some(prev) = left {
+                join += crate::custom_font::kerning_adjust_fp(
+                    self.root,
+                    self.library,
+                    &mut *self.metrics,
+                    self.settings.size,
+                    self.settings.weight,
+                    previous_style,
+                    prev,
+                    b' ' as u16,
+                ) as i32;
+            }
+            let index =
+                usize::from(reader_layout::style_marker_code(previous_style) as u8 - b'0') & 3;
+            if self.space_advances[index] == 0 {
+                self.space_advances[index] =
+                    self.piece(" ", previous_style, false).advance_fp.max(1);
+            }
+            join += self.space_advances[index];
+            left = Some(b' ' as u16);
         }
-        let index = usize::from(reader_layout::style_marker_code(previous_style) as u8 - b'0') & 3;
-        if self.space_advances[index] == 0 {
-            self.space_advances[index] = self.piece(" ", previous_style, false).advance_fp.max(1);
+        if style == previous_style {
+            if let (Some(left), Some(right)) = (left, first) {
+                join += crate::custom_font::kerning_adjust_fp(
+                    self.root,
+                    self.library,
+                    &mut *self.metrics,
+                    self.settings.size,
+                    self.settings.weight,
+                    previous_style,
+                    left,
+                    right,
+                ) as i32;
+            }
         }
-        self.space_advances[index]
+        join
     }
 
     fn space(&mut self, style: FontStyle) -> i16 {
@@ -2546,14 +2586,10 @@ where
             return ui::reading::word_space_width(self.settings, style);
         }
         // As the SD font's justified drawing takes it.
-        let width = |piece: InkPiece| {
-            piece
-                .right(piece.advance_fp)
-                .max(fixed_ceil(piece.advance_fp))
-        };
-        let wide = self.piece(" x", style, false);
-        let narrow = self.piece("x", style, false);
-        width(wide).saturating_sub(width(narrow))
+        let piece = self.piece(" ", style, false);
+        piece
+            .right(piece.advance_fp)
+            .max(fixed_ceil(piece.advance_fp))
     }
 
     fn breaks(&mut self, word: &str, out: &mut heapless::Vec<WordBreak, MAX_WORD_BREAKS>) {

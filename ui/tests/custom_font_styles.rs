@@ -288,11 +288,13 @@ fn draw_custom_page(store: &ReaderStore) -> Box<Framebuffer> {
 
     let mut fb = Box::new(Framebuffer::new());
     let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
     assert!(custom_font::draw_reading_page_body(
         &root,
         &mut fb,
         store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         |_, _| {},
     ));
@@ -409,4 +411,312 @@ fn custom_font_old_start_style_differs() {
         old.bytes() != fixed.bytes(),
         "the old start style should draw differently"
     );
+}
+
+/// A synthetic pack with explicit kerning tables per style so we can verify
+/// bit-exact kerning parity across layout measurement (`for_each_metric` /
+/// `kerning_adjust_fp`), centered/justified line widths, and pixel rendering.
+fn synthetic_kerned_pack() -> ([FontPackFaceRecord; 4], Vec<u8>) {
+    let (mut faces, mut bytes) = synthetic_pack();
+    let per_face_kern: [&[(u16, u16, i16)]; 4] = [
+        // Regular: sorted by (left, right)
+        &[
+            (b'A' as u16, b'V' as u16, -32), // -2 px
+            (b'T' as u16, b'o' as u16, -16), // -1 px
+            (b'f' as u16, b'i' as u16, 16),  // +1 px
+        ],
+        // Italic: sorted by (left, right)
+        &[
+            (b'A' as u16, b'V' as u16, -48), // -3 px
+            (b'W' as u16, b'a' as u16, -32), // -2 px
+        ],
+        // Bold: empty
+        &[],
+        // BoldItalic: empty
+        &[],
+    ];
+    for (face_idx, pairs) in per_face_kern.iter().enumerate() {
+        let kern_offset = bytes.len() as u32;
+        for &(left, right, adjust_fp) in *pairs {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+            bytes.extend_from_slice(&adjust_fp.to_le_bytes());
+        }
+        faces[face_idx].kerning_offset = kern_offset;
+        faces[face_idx].kerning_count = pairs.len() as u32;
+    }
+    (faces, bytes)
+}
+
+fn expected_kern_fp(style: FontStyle, left: u16, right: u16) -> i16 {
+    match (style, left, right) {
+        (FontStyle::Regular, 0x41, 0x56) => -32, // A V
+        (FontStyle::Regular, 0x54, 0x6F) => -16, // T o
+        (FontStyle::Regular, 0x66, 0x69) => 16,  // f i
+        (FontStyle::Italic, 0x41, 0x56) => -48,  // A V
+        (FontStyle::Italic, 0x57, 0x61) => -32,  // W a
+        _ => 0,
+    }
+}
+
+#[test]
+fn custom_font_kerning_matches_between_layout_measurement_and_draw() {
+    let (faces, pack) = synthetic_kerned_pack();
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+    root.make_dir_in_dir(CACHE_ROOT_DIR).unwrap();
+    let xteink = root.open_dir(CACHE_ROOT_DIR).unwrap();
+    xteink.make_dir_in_dir(FONT_PACK_DIR).unwrap();
+    let fonts = xteink.open_dir(FONT_PACK_DIR).unwrap();
+    let file = fonts
+        .open_file_in_dir(FONT_PACK_FILE, Mode::ReadWriteCreate)
+        .unwrap();
+    file.write(&pack).unwrap();
+    file.close().unwrap();
+    drop(fonts);
+    drop(xteink);
+
+    let mut store = Box::new(ReaderStore::new());
+    store.set_layout(custom_settings(), false);
+    store.set_custom_font(Some("Kerned"), 0xCAFE_BABE_1234_5678, &faces);
+
+    // Line 0: Left-aligned Regular + Italic kerned pairs + style-boundary pair
+    // (`A` Regular then `V` Italic MUST NOT kern across the style change!).
+    let line0_runs: &[(FontStyle, &str)] = &[
+        (FontStyle::Regular, "AV To fi A"),
+        (FontStyle::Italic, "V AV Wa"),
+    ];
+    // Line 1: Centered kerned text (tests CustomInkCursor centering math).
+    let line1_runs: &[(FontStyle, &str)] = &[
+        (FontStyle::Regular, "AVAV To "),
+        (FontStyle::Italic, "AVWa"),
+    ];
+    let text0 = builder_text(line0_runs);
+    let text1 = builder_text(line1_runs);
+    assert!(store.push_line_block(
+        &text0,
+        FontStyle::Regular,
+        TextRole::Body,
+        TextAlign::Left,
+        true,
+        0,
+    ));
+    assert!(store.push_line_block(
+        &text1,
+        FontStyle::Regular,
+        TextRole::Body,
+        TextAlign::Center,
+        true,
+        0,
+    ));
+    reader_layout::rebuild_page_index(&mut store);
+
+    let mut fb = Box::new(Framebuffer::new());
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
+    assert!(custom_font::draw_reading_page_body(
+        &root,
+        &mut fb,
+        &store,
+        &mut metrics,
+        &mut bitmaps,
+        store.pages[0],
+        |_, _| {},
+    ));
+
+    // Build an independent pixel-exact reference using the same kerning rules.
+    let page_box = store.page_box();
+    let mut baselines = Vec::new();
+    ui::reading::for_each_drawable_block(&*store, store.pages[0], |block| {
+        baselines.push((block.y, block.indent));
+        true
+    });
+    let mut want = Box::new(Framebuffer::new());
+    let measure_runs = |runs: &[(FontStyle, &str)]| -> i16 {
+        let mut cursor_fp = 0i32;
+        let mut right = 0i16;
+        for &(style, run) in runs {
+            let mut prev = None;
+            for ch in run.chars() {
+                let cp = ch as u16;
+                if let Some(left) = prev {
+                    cursor_fp += expected_kern_fp(style, left, cp) as i32;
+                }
+                let x = display::font::fixed_round(cursor_fp);
+                let w = if ch == ' ' { 0 } else { GLYPH_WIDTH as i16 };
+                right = right.max(x + w);
+                cursor_fp += (advance(style, ch) as i32) << 4;
+                prev = Some(cp);
+            }
+        }
+        right.max(display::font::fixed_ceil(cursor_fp))
+    };
+
+    for ((runs, align), (baseline, indent)) in [
+        (line0_runs, TextAlign::Left),
+        (line1_runs, TextAlign::Center),
+    ]
+    .into_iter()
+    .zip(baselines)
+    {
+        let width = measure_runs(runs);
+        let mut cursor_x = match align {
+            TextAlign::Center => {
+                let clamped = width.min(page_box.right - page_box.left);
+                ((page_box.left + page_box.right - clamped) / 2).max(page_box.left)
+            }
+            _ => page_box.x_for(TextRole::Body) + indent,
+        };
+        for &(style, run) in runs {
+            let mut cursor_fp = (cursor_x as i32) << 4;
+            let mut prev = None;
+            let face = face_of(style);
+            for ch in run.chars() {
+                let cp = ch as u16;
+                if let Some(left) = prev {
+                    cursor_fp += expected_kern_fp(style, left, cp) as i32;
+                }
+                let x = display::font::fixed_round(cursor_fp);
+                if ch != ' ' {
+                    for row in 0..GLYPH_HEIGHT {
+                        let bits = glyph_row(face, row);
+                        for col in 0..GLYPH_WIDTH as usize {
+                            if bits & (0x80 >> col) != 0 {
+                                want.set_pixel(
+                                    x as usize + col,
+                                    (baseline as usize) - GLYPH_HEIGHT + row,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+                cursor_fp += (advance(style, ch) as i32) << 4;
+                prev = Some(cp);
+            }
+            cursor_x = display::font::fixed_round(cursor_fp);
+        }
+    }
+
+    let differing = (0..fb.frame_height())
+        .flat_map(|y| (0..fb.frame_width()).map(move |x| (x, y)))
+        .filter(|&(x, y)| fb.pixel(x, y) != want.pixel(x, y))
+        .count();
+    assert_eq!(differing, 0, "kerned custom draw differs by {differing} px");
+
+    // Verify `for_each_metric` (used by `block_sink` layout) measures the exact
+    // same kerned advance as `draw_reading_page_body` and `measure_runs`.
+    for (text, runs) in [(&text0, line0_runs), (&text1, line1_runs)] {
+        let mut advance_fp = 0i32;
+        let mut right = 0i16;
+        let mut previous = None;
+        custom_font::for_each_metric(
+            &root,
+            &store,
+            &mut metrics,
+            FontSize::Medium,
+            display::font::FontWeight::Normal,
+            FontStyle::Regular,
+            &mut previous,
+            text,
+            |_, _, kern_fp, metric| {
+                let metric = metric.expect("metric");
+                advance_fp += kern_fp as i32;
+                let x = display::font::fixed_round(advance_fp);
+                right = right.max(x + metric.x_offset as i16 + metric.width as i16);
+                advance_fp += metric.advance_fp as i32;
+            },
+        );
+        let measured = right.max(display::font::fixed_ceil(advance_fp));
+        assert_eq!(measured, measure_runs(runs));
+    }
+
+    // Verify `kerning_adjust_fp` directly for Regular and Italic.
+    assert_eq!(
+        custom_font::kerning_adjust_fp(
+            &root,
+            &store,
+            &mut metrics,
+            FontSize::Medium,
+            display::font::FontWeight::Normal,
+            FontStyle::Regular,
+            b'A' as u16,
+            b'V' as u16,
+        ),
+        -32
+    );
+    assert_eq!(
+        custom_font::kerning_adjust_fp(
+            &root,
+            &store,
+            &mut metrics,
+            FontSize::Medium,
+            display::font::FontWeight::Normal,
+            FontStyle::Italic,
+            b'A' as u16,
+            b'V' as u16,
+        ),
+        -48
+    );
+    assert_eq!(
+        custom_font::kerning_adjust_fp(
+            &root,
+            &store,
+            &mut metrics,
+            FontSize::Medium,
+            display::font::FontWeight::Normal,
+            FontStyle::Regular,
+            b'W' as u16,
+            b'a' as u16,
+        ),
+        0
+    );
+}
+
+#[test]
+fn custom_font_draw_while_aborts_cleanly_on_press() {
+    let store = store_lines(|text| {
+        let style = ui::reading::line_opening_style(text, FontStyle::Regular);
+        (text.into(), style)
+    });
+    let (_, pack) = synthetic_pack();
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+    root.make_dir_in_dir(CACHE_ROOT_DIR).unwrap();
+    let xteink = root.open_dir(CACHE_ROOT_DIR).unwrap();
+    xteink.make_dir_in_dir(FONT_PACK_DIR).unwrap();
+    let fonts = xteink.open_dir(FONT_PACK_DIR).unwrap();
+    let file = fonts
+        .open_file_in_dir(FONT_PACK_FILE, Mode::ReadWriteCreate)
+        .unwrap();
+    file.write(&pack).unwrap();
+    file.close().unwrap();
+    drop(fonts);
+    drop(xteink);
+
+    let mut fb = Box::new(Framebuffer::new());
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
+    let mut checks = 0usize;
+    let outcome = custom_font::draw_reading_page_body_while(
+        &root,
+        &mut fb,
+        &store,
+        &mut metrics,
+        &mut bitmaps,
+        store.pages[0],
+        |_, _| {},
+        || {
+            checks += 1;
+            checks < 3
+        },
+    );
+    assert_eq!(outcome, custom_font::DrawOutcome::Aborted);
+    assert_eq!(checks, 3);
 }

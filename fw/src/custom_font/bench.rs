@@ -20,6 +20,7 @@ pub(crate) fn run<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     store: &ReaderStore,
     metrics: &mut MetricCache,
+    bitmaps: &mut BitmapCache,
 ) -> bool
 where
     D: embedded_sdmmc::BlockDevice,
@@ -46,7 +47,7 @@ where
     }
     memcpy_bench();
     let bulk_ok = sequential_read_bench(root);
-    let result = exercise(root, fb, store, metrics) && bulk_ok;
+    let result = exercise(root, fb, store, metrics, bitmaps) && bulk_ok;
     let removed = cleanup(root);
     esp_println::println!(
         "bench: font_fixture status=complete ok={} cleanup={} bytes={}",
@@ -162,12 +163,7 @@ fn spi_counters() -> [&'static core::sync::atomic::AtomicU32; 5] {
 }
 
 fn reset_metrics(cache: &mut MetricCache) {
-    for slot in &mut cache.slots {
-        slot.key = None;
-    }
-    for slot in &mut cache.non_ascii {
-        slot.key = None;
-    }
+    cache.clear();
 }
 
 #[inline(never)]
@@ -176,6 +172,7 @@ fn exercise<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     source: &ReaderStore,
     cache: &mut MetricCache,
+    bitmaps: &mut BitmapCache,
 ) -> bool
 where
     D: embedded_sdmmc::BlockDevice,
@@ -205,11 +202,13 @@ where
     };
 
     reset_metrics(cache);
+    bitmaps.clear();
     let mut font = CustomFontFile {
         file: &file,
         source,
         cache,
-        bitmaps: BitmapCache::new(),
+        bitmaps,
+        bitmap_key: header.identity,
     };
     // Check a page-sized glyph workload while preserving the caller's frame.
     // Each cell is restored immediately, avoiding a second full framebuffer.
@@ -223,7 +222,7 @@ where
         }
         let drawn = font
             .metric_for_char(face, 'A')
-            .and_then(|metric| {
+            .and_then(|(_, metric)| {
                 font.draw_glyph_bitmap(fb, face, metric, left as i16, top as i16 + 8)
             })
             .is_some();
@@ -249,6 +248,7 @@ where
     }
     let after_warm = crate::sd_session::sd_stats::snapshot();
     reset_metrics(font.cache);
+    font.bitmaps.clear();
     let cold_reads = after_cold.read_calls.wrapping_sub(before.read_calls);
     let warm_reads = after_warm.read_calls.wrapping_sub(after_cold.read_calls);
     let ok = pixels_match && glyphs > 0 && cold_reads > 0 && warm_reads == 0;

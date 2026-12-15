@@ -296,6 +296,7 @@ pub async fn run() {
                 }
                 let next_persisted = state.persisted();
                 if previous.type_settings() != state.type_settings()
+                    || previous.custom_font_index != state.custom_font_index
                     || app_core::is_portrait(previous.orientation)
                         != app_core::is_portrait(state.orientation)
                 {
@@ -913,6 +914,7 @@ fn open_book_command(state: &ReaderState, index: u16) -> StorageCommand {
         chapter: state.chapter,
         target_pages: state.page.min(u16::MAX as u32) as u16,
         type_settings: state.type_settings(),
+        custom_font_index: state.custom_font_index,
         portrait: app_core::is_portrait(state.orientation),
     }
 }
@@ -929,6 +931,7 @@ fn extend_section_command(state: &ReaderState, index: u16) -> StorageCommand {
             .unwrap_or(state.page)
             .min(u16::MAX as u32) as u16,
         type_settings: state.type_settings(),
+        custom_font_index: state.custom_font_index,
         portrait: app_core::is_portrait(state.orientation),
     }
 }
@@ -948,6 +951,7 @@ fn jump_chapter_command(state: &ReaderState, index: u16) -> StorageCommand {
         index,
         chapter: state.selection,
         type_settings: state.type_settings(),
+        custom_font_index: state.custom_font_index,
         portrait: app_core::is_portrait(state.orientation),
     }
 }

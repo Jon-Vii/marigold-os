@@ -308,6 +308,11 @@ where
 {
     esp_println::println!("epub: card init begin");
     esp_println::println!("epub: open root");
+    if library.type_settings().family == display::font::FontFamily::Custom
+        && !display::font::builtin_custom_available()
+    {
+        ensure_active_custom_font_faces_from_root(root, library);
+    }
     let mut open_name = String::<16>::new();
     let mut display_name = String::<64>::new();
     let Some(entry) = library.catalog_entry(index) else {
@@ -608,26 +613,76 @@ pub(crate) fn load_custom_font_manifest(
         );
         return;
     }
-    let manifest = sd_session::with_root(epd, sd_cs, |root| {
-        reader_cache_files::read_custom_font_manifest(root)
-    })
-    .ok()
-    .flatten();
-    if let Some(manifest) = manifest {
-        esp_println::println!(
-            "font: custom '{}' identity={:016x}",
-            manifest.name.as_str(),
-            manifest.identity
-        );
-        library.set_custom_font(
-            Some(manifest.name.as_str()),
-            manifest.identity,
-            &manifest.faces[..manifest.face_count],
-        );
-    } else {
-        esp_println::println!("font: no custom font pack");
-        library.set_custom_font(None, 0, &[]);
+    let _ = sd_session::with_root(epd, sd_cs, |root| {
+        let (entries, count) = reader_cache_files::scan_custom_fonts(root);
+        library.set_custom_fonts(&entries[..count]);
+        if count == 0 {
+            esp_println::println!("font: no custom font pack");
+            return;
+        }
+        for (idx, entry) in entries[..count].iter().enumerate() {
+            esp_println::println!(
+                "font: custom[{}] '{}' file={} identity={:016x}",
+                idx,
+                entry.name.as_str(),
+                entry.open_name.as_str(),
+                entry.identity
+            );
+        }
+        ensure_active_custom_font_faces_from_root(root, library);
+    });
+}
+
+/// Ensure the active custom font's face records are resident in `library`.
+pub(crate) fn ensure_active_custom_font_faces_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    library: &mut ReaderStore,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if display::font::builtin_custom_available() || !library.custom_font_available() {
+        return;
     }
+    let identity = library.custom_font_identity();
+    if identity == 0 || library.custom_font_faces_identity() == identity {
+        return;
+    }
+    let Some(open_name) = library.custom_font_open_name() else {
+        return;
+    };
+    let mut name_copy = String::<{ crate::reader_store::MAX_CUSTOM_FONT_OPEN_NAME }>::new();
+    if name_copy.push_str(open_name).is_err() {
+        return;
+    }
+    if let Some((faces, face_count)) =
+        reader_cache_files::read_custom_font_faces(root, name_copy.as_str(), identity)
+    {
+        library.set_active_custom_font_faces(identity, &faces[..face_count]);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn ensure_active_custom_font_faces(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    library: &mut ReaderStore,
+) {
+    if display::font::builtin_custom_available()
+        || !library.custom_font_available()
+        || library.custom_font_faces_identity() == library.custom_font_identity()
+    {
+        return;
+    }
+    let _ = sd_session::with_root(epd, sd_cs, |root| {
+        ensure_active_custom_font_faces_from_root(root, library);
+    });
 }
 
 /// Track the chapter for the page just rendered while reading, past the

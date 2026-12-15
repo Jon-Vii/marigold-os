@@ -264,6 +264,7 @@ impl WebEmulator {
                 line_spacing: self.state.line_spacing as u8,
                 font_weight: self.state.font_weight as u8,
                 font_family: self.state.font_family as u8,
+                custom_font_index: self.state.custom_font_index,
                 front_buttons: self.state.front_buttons as u8,
                 alignment: self.state.alignment as u8,
             },
@@ -284,6 +285,7 @@ impl WebEmulator {
                 line_spacing: snapshot[6] as u8,
                 font_weight: snapshot[7] as u8,
                 font_family: snapshot[8] as u8,
+                custom_font_index: 0,
                 front_buttons: snapshot[9] as u8,
                 alignment: snapshot[10] as u8,
             },
@@ -480,6 +482,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: 5,
             type_settings: next.type_settings(),
+            custom_font_index: next.custom_font_index,
             portrait: app_core::is_portrait(next.orientation),
         });
     }
@@ -492,6 +495,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: next.page.saturating_add(5).min(u16::MAX as u32) as u16,
             type_settings: next.type_settings(),
+            custom_font_index: next.custom_font_index,
             portrait: app_core::is_portrait(next.orientation),
         });
     }

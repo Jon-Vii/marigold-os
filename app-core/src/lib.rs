@@ -232,6 +232,7 @@ impl RefreshPlanner {
             || request.line_spacing != last.line_spacing
             || request.font_weight != last.font_weight
             || request.font_family != last.font_family
+            || request.custom_font_index != last.custom_font_index
             || request.alignment != last.alignment
         {
             return RefreshMode::FastClean;
@@ -322,6 +323,7 @@ pub struct RenderRequest {
     pub line_spacing: LineSpacing,
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
+    pub custom_font_index: u8,
     pub alignment: Alignment,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
@@ -360,6 +362,7 @@ impl RenderRequest {
                 page: self.page,
                 orientation: self.orientation,
                 type_settings: self.type_settings(),
+                custom_font_index: self.custom_font_index,
             },
         )
     }
@@ -387,6 +390,7 @@ pub struct ReadingPageKey {
     pub page: u32,
     pub orientation: DisplayOrientation,
     pub type_settings: TypeSettings,
+    pub custom_font_index: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +419,7 @@ pub enum StorageCommand {
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         /// Paginate into the portrait page box. Rides beside the type
         /// settings because it changes wrap points the same way.
         portrait: bool,
@@ -426,6 +431,7 @@ pub enum StorageCommand {
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         portrait: bool,
     },
     /// Load the full chapter list (TOC.BIN) into the reader's section buffer
@@ -444,6 +450,7 @@ pub enum StorageCommand {
         index: u16,
         chapter: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         portrait: bool,
     },
     StoreProgress(PersistedAppState),
@@ -482,35 +489,47 @@ impl StorageCommand {
     /// relayout kept) are spent. `None` for commands that are not reader
     /// requests.
     pub fn retry_at_page(self, page: u32) -> Option<Self> {
-        let (request_id, book_id, index, chapter, type_settings, portrait) = match self {
-            Self::OpenBook {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-                ..
-            }
-            | Self::ExtendSection {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-                ..
-            }
-            | Self::JumpChapter {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-            } => (request_id, book_id, index, chapter, type_settings, portrait),
-            _ => return None,
-        };
+        let (request_id, book_id, index, chapter, type_settings, custom_font_index, portrait) =
+            match self {
+                Self::OpenBook {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                    ..
+                }
+                | Self::ExtendSection {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                    ..
+                }
+                | Self::JumpChapter {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                } => (
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                ),
+                _ => return None,
+            };
         Some(Self::ExtendSection {
             request_id,
             book_id,
@@ -518,6 +537,7 @@ impl StorageCommand {
             chapter,
             target_pages: page.min(u32::from(u16::MAX)) as u16,
             type_settings,
+            custom_font_index,
             portrait,
         })
     }
@@ -713,7 +733,7 @@ pub enum LibraryEvent {
         page: u32,
     },
     CustomFont {
-        available: bool,
+        count: u8,
     },
     FirmwareFiles {
         count: u16,
@@ -733,6 +753,7 @@ pub enum LibraryEvent {
         line_spacing: u8,
         font_weight: u8,
         font_family: u8,
+        custom_font_index: u8,
         front_buttons: u8,
         alignment: u8,
     },
@@ -844,6 +865,7 @@ pub struct PersistedAppState {
     pub line_spacing: u8,
     pub font_weight: u8,
     pub font_family: u8,
+    pub custom_font_index: u8,
     pub front_buttons: u8,
     pub alignment: u8,
     pub source_hash: u32,
@@ -880,7 +902,8 @@ pub struct ReaderState {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
-    pub custom_font_available: bool,
+    pub custom_font_count: u8,
+    pub custom_font_index: u8,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
     pub nav_raw: u16,
@@ -924,7 +947,8 @@ impl ReaderState {
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
             alignment: Alignment::Justified,
-            custom_font_available: false,
+            custom_font_count: 0,
+            custom_font_index: 0,
             last_button: None,
             aux_raw: 0,
             nav_raw: 0,
@@ -1344,10 +1368,15 @@ impl ReaderState {
                     self.chapter = current_chapter;
                 }
             }
-            LibraryEvent::CustomFont { available } => {
-                self.custom_font_available = available;
-                if !available && self.font_family == FontFamily::Custom {
-                    self.font_family = FontFamily::Literata;
+            LibraryEvent::CustomFont { count } => {
+                self.custom_font_count = count;
+                if count == 0 {
+                    self.custom_font_index = 0;
+                    if self.font_family == FontFamily::Custom {
+                        self.font_family = FontFamily::Literata;
+                    }
+                } else if self.custom_font_index >= count {
+                    self.custom_font_index = 0;
                 }
                 self.dirty = Rect::FULL;
             }
@@ -1380,6 +1409,7 @@ impl ReaderState {
                 line_spacing,
                 font_weight,
                 font_family,
+                custom_font_index,
                 front_buttons,
                 alignment,
             } => {
@@ -1425,12 +1455,20 @@ impl ReaderState {
                     self.font_weight = weight;
                 }
                 if let Some(family) = FontFamily::from_u8(font_family) {
-                    self.font_family =
-                        if family == FontFamily::Custom && !self.custom_font_available {
-                            FontFamily::Literata
+                    if family == FontFamily::Custom && self.custom_font_count > 0 {
+                        self.font_family = FontFamily::Custom;
+                        self.custom_font_index = if custom_font_index < self.custom_font_count {
+                            custom_font_index
                         } else {
-                            family
+                            0
                         };
+                    } else if family == FontFamily::Custom {
+                        self.font_family = FontFamily::Literata;
+                        self.custom_font_index = 0;
+                    } else {
+                        self.font_family = family;
+                        self.custom_font_index = 0;
+                    }
                 }
                 if let Some(front) = front_buttons_from_u8(front_buttons) {
                     self.front_buttons = front;
@@ -1507,6 +1545,7 @@ impl ReaderState {
             line_spacing: self.line_spacing,
             font_weight: self.font_weight,
             font_family: self.font_family,
+            custom_font_index: self.custom_font_index,
             alignment: self.alignment,
             last_button: self.last_button,
             aux_raw: self.aux_raw,
@@ -1578,6 +1617,7 @@ impl ReaderState {
             line_spacing: self.line_spacing as u8,
             font_weight: self.font_weight as u8,
             font_family: self.font_family as u8,
+            custom_font_index: self.custom_font_index,
             front_buttons: self.front_buttons as u8,
             alignment: self.alignment as u8,
             source_hash: 0,
@@ -1767,7 +1807,13 @@ fn orient_button(orientation: DisplayOrientation, button: Option<Button>) -> Opt
 fn apply_setting(mut state: ReaderState) -> ReaderState {
     match state.selection {
         0 => {
-            state.font_family = next_font_family(state.font_family, state.custom_font_available);
+            let (family, index) = next_typeface(
+                state.font_family,
+                state.custom_font_index,
+                state.custom_font_count,
+            );
+            state.font_family = family;
+            state.custom_font_index = index;
         }
         1 => {
             state.font_size = match state.font_size {
@@ -1826,12 +1872,24 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
     state
 }
 
-fn next_font_family(family: FontFamily, custom_available: bool) -> FontFamily {
-    match (family, custom_available) {
-        (FontFamily::Literata, _) => FontFamily::Merriweather,
-        (FontFamily::Merriweather, true) => FontFamily::Custom,
-        (FontFamily::Merriweather, false) => FontFamily::Literata,
-        (FontFamily::Custom, _) => FontFamily::Literata,
+fn next_typeface(family: FontFamily, custom_index: u8, custom_count: u8) -> (FontFamily, u8) {
+    match family {
+        FontFamily::Literata => (FontFamily::Merriweather, 0),
+        FontFamily::Merriweather => {
+            if custom_count > 0 {
+                (FontFamily::Custom, 0)
+            } else {
+                (FontFamily::Literata, 0)
+            }
+        }
+        FontFamily::Custom => {
+            let next = custom_index.saturating_add(1);
+            if next < custom_count {
+                (FontFamily::Custom, next)
+            } else {
+                (FontFamily::Literata, 0)
+            }
+        }
     }
 }
 
@@ -2606,6 +2664,7 @@ mod tests {
                 line_spacing: LineSpacing::Normal as u8,
                 font_weight: FontWeight::Normal as u8,
                 font_family: FontFamily::Literata as u8,
+                custom_font_index: 0,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
             },
@@ -2638,6 +2697,7 @@ mod tests {
             line_spacing: LineSpacing::Normal as u8,
             font_weight: FontWeight::Normal as u8,
             font_family: FontFamily::Literata as u8,
+            custom_font_index: 0,
             front_buttons: FrontButtons::PagesRight as u8,
             alignment: 0,
         };
@@ -2669,6 +2729,7 @@ mod tests {
                 line_spacing: 0,
                 font_weight: 0,
                 font_family: 0,
+                custom_font_index: 0,
                 front_buttons: 0,
                 alignment: 0,
             },
@@ -2693,6 +2754,7 @@ mod tests {
                 line_spacing: LineSpacing::Normal as u8,
                 font_weight: FontWeight::Normal as u8,
                 font_family: FontFamily::Literata as u8,
+                custom_font_index: 0,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
             },
@@ -2904,45 +2966,88 @@ mod tests {
     #[test]
     fn settings_typeface_cycles_custom_only_when_available() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: true });
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1 });
         assert_eq!(state.selection, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Merriweather);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Literata);
     }
 
     #[test]
+    fn settings_typeface_cycles_through_multiple_custom_fonts() {
+        let mut state = press(ReaderState::boot(), Button::Next);
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3 });
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Merriweather, 0)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 0)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 1)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 2)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Literata, 0)
+        );
+    }
+
+    #[test]
     fn removing_custom_font_falls_back_to_literata() {
         let mut state = ReaderState::boot();
-        state.custom_font_available = true;
+        state.custom_font_count = 2;
         state.font_family = FontFamily::Custom;
-        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: false });
+        state.custom_font_index = 1;
+        // Shrinking the list below the selected index resets to 0.
+        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1 });
+        assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 0);
+        assert_eq!(state.custom_font_count, 1);
+
+        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0 });
         assert_eq!(state.font_family, FontFamily::Literata);
-        assert!(!state.custom_font_available);
+        assert_eq!(state.custom_font_index, 0);
+        assert_eq!(state.custom_font_count, 0);
     }
 
     #[test]
     fn library_restore_updates_progress_and_preferences() {
-        let state = ReaderState::boot().apply_library_event(
-            CTX,
-            LibraryEvent::Restored {
-                book_id: 2,
-                chapter: 4,
-                page: 12,
-                page_count: 0,
-                reading_orientation: DisplayOrientation::PortraitButtonsRight as u8,
-                refresh_policy: RefreshPolicy::FastOnly as u8,
-                font_size: FontSize::Large as u8,
-                line_spacing: LineSpacing::Compact as u8,
-                font_weight: FontWeight::Normal as u8,
-                font_family: FontFamily::Literata as u8,
-                front_buttons: FrontButtons::PagesRight as u8,
-                alignment: Alignment::Left as u8,
-            },
-        );
+        let state = ReaderState::boot()
+            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3 })
+            .apply_library_event(
+                CTX,
+                LibraryEvent::Restored {
+                    book_id: 2,
+                    chapter: 4,
+                    page: 12,
+                    page_count: 0,
+                    reading_orientation: DisplayOrientation::PortraitButtonsRight as u8,
+                    refresh_policy: RefreshPolicy::FastOnly as u8,
+                    font_size: FontSize::Large as u8,
+                    line_spacing: LineSpacing::Compact as u8,
+                    font_weight: FontWeight::Normal as u8,
+                    font_family: FontFamily::Custom as u8,
+                    custom_font_index: 2,
+                    front_buttons: FrontButtons::PagesRight as u8,
+                    alignment: Alignment::Left as u8,
+                },
+            );
         assert_eq!(state.book_id, 2);
         assert_eq!(state.chapter, 4);
         assert_eq!(state.page, 12);
@@ -2950,7 +3055,10 @@ mod tests {
         assert_eq!(state.refresh_policy, RefreshPolicy::FastOnly);
         assert_eq!(state.font_size, FontSize::Large);
         assert_eq!(state.line_spacing, LineSpacing::Compact);
+        assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 2);
         assert_eq!(state.alignment, Alignment::Left);
+        assert_eq!(state.persisted().custom_font_index, 2);
     }
 
     #[test]
@@ -3212,6 +3320,7 @@ mod tests {
             line_spacing: 0,
             font_weight: 0,
             font_family: 0,
+            custom_font_index: 0,
             front_buttons: 0,
             alignment: 0,
             source_hash: 0,
@@ -3228,6 +3337,7 @@ mod tests {
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::ExtendSection {
@@ -3237,6 +3347,7 @@ mod tests {
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::LoadChapters {
@@ -3250,6 +3361,7 @@ mod tests {
                 index: 0,
                 chapter: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::StoreProgress(persisted),
@@ -3306,6 +3418,7 @@ mod tests {
             chapter: 4,
             target_pages: 97,
             type_settings: settings,
+            custom_font_index: 2,
             portrait: true,
         };
         for request in [
@@ -3316,6 +3429,7 @@ mod tests {
                 chapter: 4,
                 target_pages: 0,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
             StorageCommand::ExtendSection {
@@ -3325,6 +3439,7 @@ mod tests {
                 chapter: 4,
                 target_pages: 120,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
             StorageCommand::JumpChapter {
@@ -3333,6 +3448,7 @@ mod tests {
                 index: 2,
                 chapter: 4,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
         ] {

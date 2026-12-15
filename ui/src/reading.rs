@@ -1055,8 +1055,10 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// some styled runs and parser chunks; retire those lines. v25: the portrait
 /// page ends 8 rows higher, clear of the bezel. v26: a justified line left
 /// ragged, or a third hyphenated line in a row, has the lines around it
-/// broken again for the best fit, which moves line ends there.
-const READER_LAYOUT_VERSION: u16 = 26;
+/// broken again for the best fit, which moves line ends there. v27: SD custom
+/// font packs now apply their kerning pairs during layout and drawing, moving
+/// line breaks under custom packs.
+const READER_LAYOUT_VERSION: u16 = 27;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must
@@ -1455,7 +1457,23 @@ impl InkPiece {
         self.last = Some(drawn);
     }
 
-    /// One glyph that kerns with nothing (an SD font's), at its advance.
+    /// One glyph of an SD custom face, kerned against the glyph before by
+    /// `kern_fp`, at its advance.
+    pub fn push_kerned_metric(
+        &mut self,
+        drawn: u16,
+        kern_fp: i16,
+        metric: &display::font::GlyphMetric,
+    ) {
+        if self.last.is_some() {
+            self.advance_fp += kern_fp as i32;
+        }
+        self.push_metric(metric);
+        self.first.get_or_insert(drawn);
+        self.last = Some(drawn);
+    }
+
+    /// One glyph that kerns with nothing, at its advance.
     pub fn push_metric(&mut self, metric: &display::font::GlyphMetric) {
         self.ink_from(metric.x_offset as i16 + metric.width as i16);
         self.advance_fp += metric.advance_fp as i32;

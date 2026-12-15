@@ -643,7 +643,8 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
     reader_layout::rebuild_page_index(&mut store);
     assert_eq!(store.page_count, 1);
 
-    let mut metrics = custom_font::MetricCache::new();
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
     let mut fb = display::fb::Framebuffer::new();
     fb.set_frame(display::fb::FbFrame::Landscape);
     let mut drawn = Vec::new();
@@ -652,6 +653,7 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         |_, image| drawn.push((image.x, image.y, image.width, image.height, image.slot)),
     ));
@@ -675,6 +677,7 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         ui::reading::draw_image_placeholder,
     ));
@@ -741,7 +744,8 @@ fn the_custom_face_stands_inline_images_in_their_lines() {
     reader_layout::rebuild_page_index(&mut store);
     assert_eq!(store.page_count, 1);
 
-    let mut metrics = custom_font::MetricCache::new();
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
     let mut fb = display::fb::Framebuffer::new();
     fb.set_frame(display::fb::FbFrame::Landscape);
     let mut drawn = Vec::new();
@@ -750,6 +754,7 @@ fn the_custom_face_stands_inline_images_in_their_lines() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         |_, image| drawn.push((image.x, image.y, image.width, image.height, image.slot)),
     ));

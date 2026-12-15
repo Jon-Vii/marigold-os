@@ -24,9 +24,12 @@ pub(crate) const MAX_OVERVIEW_CHAPTERS: usize = 256;
 /// read on demand from TOC.BIN as the chapter changes.
 const MAX_CURRENT_CHAPTER_TITLE: usize = 60;
 pub(crate) const MAX_CUSTOM_FONT_NAME: usize = proto::font_pack::FONT_PACK_MAX_NAME_BYTES;
+pub(crate) const MAX_CUSTOM_FONT_OPEN_NAME: usize = 12;
+pub(crate) const MAX_CUSTOM_FONTS: usize = proto::font_pack::MAX_CUSTOM_FONTS;
 pub(crate) const MAX_CUSTOM_FONT_FACES: usize = 12;
-// The counts of both are kept in a byte.
+// The counts are kept in a byte.
 const _: () = assert!(MAX_CUSTOM_FONT_FACES <= u8::MAX as usize);
+const _: () = assert!(MAX_CUSTOM_FONTS <= u8::MAX as usize);
 const _: () = assert!(MAX_FIRMWARE_FILES <= u8::MAX as usize);
 // ~14 pages per 16 KB section at the default size, so 320 covers ~4,500
 // pages -- enough for very long books (e.g. HPMOR) to cache whole rather
@@ -517,6 +520,23 @@ impl core::hash::Hasher for StoreHasher {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CustomFontEntry {
+    pub(crate) name: String<MAX_CUSTOM_FONT_NAME>,
+    pub(crate) open_name: String<MAX_CUSTOM_FONT_OPEN_NAME>,
+    pub(crate) identity: u64,
+}
+
+impl CustomFontEntry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            name: String::new(),
+            open_name: String::new(),
+            identity: 0,
+        }
+    }
+}
+
 /// Hashing it whole is what lets the display task trust a page it drew
 /// ahead of a press (see [`ReaderStore::fingerprint`]); every field must be
 /// `Hash`, so a new one is covered as soon as it compiles.
@@ -633,9 +653,10 @@ pub(crate) struct ReaderStore {
     type_settings: TypeSettings,
     /// Whether the current layout paginates into the portrait page box.
     portrait: bool,
-    custom_font_available: bool,
-    custom_font_identity: u64,
-    custom_font_name: String<MAX_CUSTOM_FONT_NAME>,
+    custom_fonts: [CustomFontEntry; MAX_CUSTOM_FONTS],
+    custom_font_count: u8,
+    active_custom_font: u8,
+    custom_font_faces_identity: u64,
     custom_font_faces: [proto::font_pack::FontPackFaceRecord; MAX_CUSTOM_FONT_FACES],
     /// Up to `MAX_CUSTOM_FONT_FACES`; a byte, like `firmware_count`.
     custom_font_face_count: u8,
@@ -706,12 +727,75 @@ impl ReaderStore {
             page_count: 0,
             type_settings: TypeSettings::DEFAULT,
             portrait: false,
-            custom_font_available: false,
-            custom_font_identity: 0,
-            custom_font_name: String::new(),
+            custom_fonts: [const { CustomFontEntry::new() }; MAX_CUSTOM_FONTS],
+            custom_font_count: 0,
+            active_custom_font: 0,
+            custom_font_faces_identity: 0,
             custom_font_faces: [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES],
             custom_font_face_count: 0,
         }
+    }
+
+    /// A 64-bit digest of every field of the store that drawing `global_page`
+    /// (body plus footer) reads: layout, status, active custom font + faces,
+    /// settled page number, this page's chapter-page counter, truncated-end
+    /// flag, and this page's own block records, styles, flags, and text bytes.
+    ///
+    /// Unlike whole-store [`Self::fingerprint`], appending unrelated later
+    /// spines during background book preparation leaves this digest unchanged,
+    /// so a staged next page stays valid while the rest of a large book builds.
+    pub(crate) fn page_fingerprint(&self, global_page: u32) -> u64 {
+        use core::hash::Hash;
+        let mut hasher = StoreHasher(STORE_HASH_SEED);
+        self.loaded_index.hash(&mut hasher);
+        self.reader_status.hash(&mut hasher);
+        self.type_settings.hash(&mut hasher);
+        self.portrait.hash(&mut hasher);
+        self.text_holds_toc.hash(&mut hasher);
+        self.section_partial.hash(&mut hasher);
+        self.book_has_images.hash(&mut hasher);
+        let settled = self.settled_page(global_page);
+        settled.hash(&mut hasher);
+        self.current_section_start_page.hash(&mut hasher);
+        self.current_section_page_count.hash(&mut hasher);
+        self.page_count.hash(&mut hasher);
+        self.chapter_page_position(global_page).hash(&mut hasher);
+        let truncated_end = self.book_cache_partial
+            && self.book_next_spine.is_none()
+            && self.book_total_pages > 0
+            && global_page.saturating_add(1) >= self.book_total_pages;
+        truncated_end.hash(&mut hasher);
+        self.custom_font_count.hash(&mut hasher);
+        self.active_custom_font.hash(&mut hasher);
+        self.custom_font_identity().hash(&mut hasher);
+        self.custom_font_open_name().hash(&mut hasher);
+        self.custom_font_face_count.hash(&mut hasher);
+        self.custom_font_faces[..usize::from(self.custom_font_face_count)].hash(&mut hasher);
+        if self.page_count > 0 && !self.text_holds_toc {
+            let local = self.local_page_for_global(global_page);
+            if let Some(&page) = self.pages[..self.page_count].get(local) {
+                page.hash(&mut hasher);
+                let first = page.first_block as usize;
+                let end = first
+                    .saturating_add(page.block_count as usize)
+                    .min(self.block_count);
+                for index in first..end {
+                    let record = self.blocks[index];
+                    record.hash(&mut hasher);
+                    self.block_styles[index].hash(&mut hasher);
+                    self.block_paragraph_end[index].hash(&mut hasher);
+                    self.block_paragraph_start[index].hash(&mut hasher);
+                    let text_start = record.text_offset as usize;
+                    let text_end = text_start
+                        .saturating_add(record.text_len as usize)
+                        .min(self.text_len);
+                    if text_start <= text_end {
+                        self.text[text_start..text_end].hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        core::hash::Hasher::finish(&hasher)
     }
 
     /// A 64-bit digest of every byte of state the store holds: the catalog
@@ -728,6 +812,7 @@ impl ReaderStore {
     /// whose streams differ in a single word always digest differently;
     /// wider differences collide with odds near 2^-64. About 50 KB, around
     /// a millisecond or two on the C3.
+    #[allow(dead_code)]
     pub(crate) fn fingerprint(&self) -> u64 {
         let mut hasher = StoreHasher(STORE_HASH_SEED);
         core::hash::Hash::hash(self, &mut hasher);
@@ -764,45 +849,163 @@ impl ReaderStore {
         self.firmware_files().get(index)
     }
 
-    pub(crate) fn set_custom_font(
-        &mut self,
-        name: Option<&str>,
-        identity: u64,
-        faces: &[proto::font_pack::FontPackFaceRecord],
-    ) {
-        self.custom_font_name.clear();
-        if let Some(name) = name {
-            let _ = self.custom_font_name.push_str(name);
-            self.custom_font_available = true;
-            self.custom_font_identity = identity;
-            let count = faces.len().min(MAX_CUSTOM_FONT_FACES);
-            self.custom_font_face_count = count as u8;
+    pub(crate) fn set_custom_fonts(&mut self, entries: &[CustomFontEntry]) {
+        let previous_identity = self.custom_font_identity();
+        let count = entries.len().min(MAX_CUSTOM_FONTS);
+        self.custom_font_count = count as u8;
+        for (slot, entry) in self.custom_fonts.iter_mut().enumerate() {
+            if slot < count {
+                *entry = entries[slot].clone();
+            } else {
+                *entry = CustomFontEntry::new();
+            }
+        }
+        if count == 0 {
+            self.active_custom_font = 0;
+            self.custom_font_faces_identity = 0;
+            self.custom_font_face_count = 0;
             self.custom_font_faces =
                 [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
-            self.custom_font_faces[..count].copy_from_slice(&faces[..count]);
-        } else {
-            self.custom_font_available = false;
-            self.custom_font_identity = 0;
+            return;
+        }
+        if previous_identity != 0 {
+            if let Some(found) = self.find_custom_font_by_identity(previous_identity) {
+                self.active_custom_font = found;
+            } else {
+                self.active_custom_font = 0;
+            }
+        } else if usize::from(self.active_custom_font) >= count {
+            self.active_custom_font = 0;
+        }
+        if self.custom_font_faces_identity != self.custom_font_identity() {
+            self.custom_font_faces_identity = 0;
             self.custom_font_face_count = 0;
             self.custom_font_faces =
                 [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
         }
     }
 
-    pub(crate) fn custom_font_available(&self) -> bool {
-        self.custom_font_available
+    pub(crate) fn set_active_custom_font_faces(
+        &mut self,
+        identity: u64,
+        faces: &[proto::font_pack::FontPackFaceRecord],
+    ) {
+        let count = faces.len().min(MAX_CUSTOM_FONT_FACES);
+        self.custom_font_faces_identity = identity;
+        self.custom_font_face_count = count as u8;
+        self.custom_font_faces =
+            [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
+        self.custom_font_faces[..count].copy_from_slice(&faces[..count]);
     }
 
+    pub(crate) fn set_custom_font(
+        &mut self,
+        name: Option<&str>,
+        identity: u64,
+        faces: &[proto::font_pack::FontPackFaceRecord],
+    ) {
+        if let Some(name) = name {
+            let mut entry = CustomFontEntry::new();
+            let _ = entry.name.push_str(name);
+            let _ = entry.open_name.push_str(proto::font_pack::FONT_PACK_FILE);
+            entry.identity = identity;
+            self.set_custom_fonts(&[entry]);
+            self.set_active_custom_font_faces(identity, faces);
+        } else {
+            self.set_custom_fonts(&[]);
+        }
+    }
+
+    /// Select custom font slot `index`. Returns true when the active slot
+    /// changed; if the store is laid out in `FontFamily::Custom`, drops the
+    /// resident section window so the book reloads/reflows under the new pack.
+    pub(crate) fn select_custom_font(&mut self, index: u8) -> bool {
+        if self.custom_font_count == 0 {
+            return false;
+        }
+        let clamped = if index < self.custom_font_count {
+            index
+        } else {
+            0
+        };
+        if self.active_custom_font == clamped {
+            return false;
+        }
+        self.active_custom_font = clamped;
+        let identity = self.custom_font_identity();
+        if self.custom_font_faces_identity != identity {
+            self.custom_font_faces_identity = 0;
+            self.custom_font_face_count = 0;
+            self.custom_font_faces =
+                [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
+        }
+        if self.type_settings.family == display::font::FontFamily::Custom {
+            self.forget_settled_images();
+            self.page_count = 0;
+            self.current_section_page_count = 0;
+            self.book_next_spine = None;
+            self.seed.clear();
+        }
+        true
+    }
+
+    pub(crate) fn custom_font_count(&self) -> u8 {
+        self.custom_font_count
+    }
+
+    pub(crate) fn active_custom_font(&self) -> u8 {
+        self.active_custom_font
+    }
+
+    pub(crate) fn custom_font_available(&self) -> bool {
+        self.custom_font_count > 0
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn custom_font_name(&self) -> &str {
-        self.custom_font_name.as_str()
+        self.custom_font_name_at(self.active_custom_font)
+    }
+
+    pub(crate) fn custom_font_name_at(&self, index: u8) -> &str {
+        self.custom_fonts
+            .get(usize::from(index))
+            .filter(|_| index < self.custom_font_count)
+            .map(|entry| entry.name.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn custom_font_open_name(&self) -> Option<&str> {
+        self.custom_fonts
+            .get(usize::from(self.active_custom_font))
+            .filter(|_| self.active_custom_font < self.custom_font_count)
+            .map(|entry| entry.open_name.as_str())
+            .filter(|name| !name.is_empty())
     }
 
     pub(crate) fn custom_font_identity(&self) -> u64 {
-        if self.custom_font_available {
-            self.custom_font_identity
-        } else {
-            0
+        self.custom_font_identity_at(self.active_custom_font)
+    }
+
+    pub(crate) fn custom_font_identity_at(&self, index: u8) -> u64 {
+        self.custom_fonts
+            .get(usize::from(index))
+            .filter(|_| index < self.custom_font_count)
+            .map(|entry| entry.identity)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn custom_font_faces_identity(&self) -> u64 {
+        self.custom_font_faces_identity
+    }
+
+    pub(crate) fn find_custom_font_by_identity(&self, identity: u64) -> Option<u8> {
+        if identity == 0 {
+            return None;
         }
+        self.custom_fonts[..usize::from(self.custom_font_count)]
+            .iter()
+            .position(|entry| entry.identity == identity)
+            .map(|index| index as u8)
     }
 
     pub(crate) fn custom_font_face(
