@@ -371,14 +371,15 @@ fn main() -> ! {
 
     ota_update::mark_running_slot_valid();
 
-    // One display band must fit a single TX DMA buffer (X4 fills it
-    // exactly; the X3's 99-byte rows leave 80 bytes slack). The RX side
-    // only ever carries SD traffic, a chunk at a time - the EPD is
-    // write-only - so it stays at chunk size; every byte saved in .bss
-    // is main-stack headroom now (see build.rs).
-    const _: () = assert!(display::BAND_BYTES <= 8000);
+    // One display band fills the TX DMA buffer directly (8,000 B on X4,
+    // 7,920 B on X3), eliminating a second band staging buffer and per-band
+    // copy. The RX side only ever carries SD traffic, a chunk at a time -
+    // the EPD is write-only - so it stays at chunk size; every byte saved in
+    // .bss is main-stack headroom now (see build.rs).
+    const _: () = assert!(display::BAND_BYTES >= sd_session::SD_SPI_CHUNK_BYTES);
+    const _: () = assert!(display::BAND_BYTES.is_multiple_of(4));
     let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
-        esp_hal::dma_buffers!(sd_session::SD_SPI_CHUNK_BYTES, 8000);
+        esp_hal::dma_buffers!(sd_session::SD_SPI_CHUNK_BYTES, display::BAND_BYTES);
     let dma_rx = esp_hal::dma::DmaRxBuf::new(rx_descriptors, rx_buffer).unwrap();
     let dma_tx = esp_hal::dma::DmaTxBuf::new(tx_descriptors, tx_buffer).unwrap();
     let epd_spi = Spi::new(
@@ -394,7 +395,13 @@ fn main() -> ! {
     .with_dma(peripherals.DMA_CH0)
     .with_buffers(dma_rx, dma_tx)
     .into_async();
-    let epd_bus = hal_ext::spi_dma::EpdBus::new(epd_spi, epd_cs, epd_dc, epd_busy, epd_rst);
+    let epd_bus = hal_ext::spi_dma::EpdBus::new(
+        hal_ext::spi_dma::DirectSpiDmaBus::new(epd_spi),
+        epd_cs,
+        epd_dc,
+        epd_busy,
+        epd_rst,
+    );
 
     // Input polls from an interrupt-priority executor so button sampling
     // keeps running while the thread executor blocks on SD/EPUB work; a

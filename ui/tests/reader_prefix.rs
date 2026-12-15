@@ -613,6 +613,7 @@ fn a_request_whose_image_wait_gives_way_retries_at_the_page_it_resolved_to() {
         chapter: 0,
         target_pages: 0,
         type_settings: settings,
+        custom_font_index: 0,
         portrait: false,
     };
     assert_eq!(retry(&mut store, open, 0), (5, 5, Some(0)));
@@ -650,6 +651,7 @@ fn a_request_whose_image_wait_gives_way_retries_at_the_page_it_resolved_to() {
         chapter: 0,
         target_pages: 20,
         type_settings: settings,
+        custom_font_index: 0,
         portrait: false,
     };
     assert_eq!(retry(&mut store, extend, 20), (29, 29, Some(20)));

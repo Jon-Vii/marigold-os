@@ -1,12 +1,14 @@
 use crate::light_sleep::{self, Hold};
 use crate::{Button, InputEvent, INPUT_EVENTS};
 use embassy_futures::select::select;
+#[cfg(not(feature = "device-x3"))]
+use embassy_time::Duration;
 use embassy_time::{Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcPin};
 use esp_hal::gpio::Input;
 #[cfg(not(feature = "device-x3"))]
 use esp_hal::peripherals::GPIO0;
-use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
+use esp_hal::peripherals::{ADC1, APB_SARADC, GPIO1, GPIO2};
 #[cfg(feature = "device-x3")]
 use portable_atomic::{AtomicU32, Ordering};
 
@@ -56,8 +58,89 @@ const REPEAT_COOLDOWN_TICKS: u8 = 32;
 const NAV_BACK_MIN_MV: u16 = 2400;
 const NAV_BACK_MAX_MV: u16 = 2700;
 const RAW_LOG_TICKS: u8 = 67;
+/// Interval between X4 battery ADC samples while active. Matches the X3
+/// fuel-gauge cadence and avoids sampling GPIO0 on every 15 ms tick.
+#[cfg(not(feature = "device-x3"))]
+const BATTERY_SAMPLE_SECS: u64 = 30;
+/// `APB_SARADC.CTRL.XPD_SAR_FORCE` encodings on ESP32-C3.
+const XPD_SAR_BY_FSM: u8 = 0b00;
+const XPD_SAR_FORCE_OFF: u8 = 0b10;
+const XPD_SAR_FORCE_ON: u8 = 0b11;
+/// Settling wait after enabling the SAR ADC analog front-end (`XPD_SAR_FORCE =
+/// 0b11`) before starting a conversion.
+const SAR_SETTLE_US: u32 = 10;
+/// Safety iteration bound for a single hardware ADC conversion (~10-15 µs).
+const ADC_POLL_MAX_ITERS: u32 = 20_000;
 #[cfg(feature = "device-x3")]
 static CACHED_GAUGE: AtomicU32 = AtomicU32::new(100 << 16);
+
+#[cfg(not(feature = "device-x3"))]
+struct BatteryTracker {
+    next_sample_at: Option<Instant>,
+    /// EMA-filtered pack voltage in millivolts.
+    filtered_mv: Option<u16>,
+    /// Most recent median raw aux ADC reading (mV, before 2x divider).
+    last_aux: u16,
+}
+
+#[cfg(not(feature = "device-x3"))]
+impl BatteryTracker {
+    const fn new() -> Self {
+        Self {
+            next_sample_at: None,
+            filtered_mv: None,
+            last_aux: 0,
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.next_sample_at.is_none_or(|due| Instant::now() >= due)
+    }
+
+    fn invalidate(&mut self) {
+        self.next_sample_at = None;
+        self.filtered_mv = None;
+    }
+
+    fn record_aux(&mut self, aux_median: u16) -> (u16, u8, u16) {
+        let raw_mv = battery_mv(aux_median);
+        #[cfg(feature = "bench-unplug")]
+        crate::tasks::bench_unplug::battery_sample(raw_mv);
+        let filtered = match self.filtered_mv {
+            Some(prev) => ((u32::from(prev) * 3 + u32::from(raw_mv) + 2) / 4) as u16,
+            None => raw_mv,
+        };
+        self.filtered_mv = Some(filtered);
+        self.last_aux = aux_median;
+        self.next_sample_at = Some(Instant::now() + Duration::from_secs(BATTERY_SAMPLE_SECS));
+        (
+            filtered,
+            app_core::lipo_battery_percent(filtered),
+            aux_median,
+        )
+    }
+
+    fn cached(&self) -> (u16, u8, u16) {
+        let mv = self.filtered_mv.unwrap_or(0);
+        (mv, app_core::lipo_battery_percent(mv), self.last_aux)
+    }
+}
+
+#[cfg(feature = "device-x3")]
+struct BatteryTracker;
+
+#[cfg(feature = "device-x3")]
+impl BatteryTracker {
+    const fn new() -> Self {
+        Self
+    }
+
+    fn due(&self) -> bool {
+        false
+    }
+
+    fn invalidate(&mut self) {}
+}
 
 #[derive(Clone, Copy)]
 struct Band {
@@ -159,6 +242,9 @@ const PAGE: &[Band] = &[
 #[embassy_executor::task]
 pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     esp_println::println!("input: started");
+    // `Adc::new()` leaves `XPD_SAR_FORCE = 0b11` permanently on; power the
+    // SAR analog front-end down until the first conversion burst.
+    sar_adc_power_off();
 
     // Wake from deep sleep is a reboot triggered by this same button. If it
     // is still held when polling starts (~1 s after wake), treat that as the
@@ -173,6 +259,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     let mut raw_log_ticks = 0u8;
     let mut reported_percent: Option<u8> = None;
     let mut battery_seeded = false;
+    let mut battery = BatteryTracker::new();
     let mut was_standby = false;
     let mut standby_sleeps = 0;
 
@@ -212,12 +299,9 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
             was_standby = true;
             let power_pressed = debounce_active_low(pins.power.is_low(), &mut power_ticks);
             if power_pressed && !last_power {
-                let (battery_mv, raw_percent, aux) = read_power(&mut adc, &mut pins).await;
-                let sample = RawSample {
-                    aux,
-                    nav: read_adc(&mut adc, &mut pins.nav_pin).await,
-                    page: read_adc(&mut adc, &mut pins.page_pin).await,
-                };
+                battery.invalidate();
+                let (battery_mv, raw_percent, sample) =
+                    sample_all_with_battery(&mut adc, &mut pins, &mut battery);
                 reported_percent = None;
                 let percent = stable_percent(&mut reported_percent, raw_percent);
                 emit(Some(Button::Power), sample, battery_mv, percent);
@@ -233,13 +317,12 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
             page_stable = StableButton::new();
         }
 
-        let (battery_mv, raw_percent, aux) = read_power(&mut adc, &mut pins).await;
-        #[cfg(feature = "bench-unplug")]
-        crate::tasks::bench_unplug::battery_sample(battery_mv);
-        let sample = RawSample {
-            aux,
-            nav: read_adc(&mut adc, &mut pins.nav_pin).await,
-            page: read_adc(&mut adc, &mut pins.page_pin).await,
+        let (battery_mv, raw_percent, sample) = if battery.due() {
+            sample_all_with_battery(&mut adc, &mut pins, &mut battery)
+        } else {
+            let (nav, page) = sample_ladders(&mut adc, &mut pins);
+            let (battery_mv, raw_percent, aux) = cached_power(&battery);
+            (battery_mv, raw_percent, RawSample { aux, nav, page })
         };
         if RAW_LOG_ENABLED {
             raw_log_ticks = raw_log_ticks.wrapping_add(1);
@@ -281,7 +364,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let nav_reading = classify(sample.nav, NAV);
         let nav = if nav_stable.starts_press(nav_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(read_adc(&mut adc, &mut pins.nav_pin).await, NAV);
+            let again = classify(sample_one_pin(&mut adc, &mut pins.nav_pin), NAV);
             nav_stable.confirm(nav_reading, again)
         } else {
             nav_stable.update(nav_reading)
@@ -296,7 +379,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let page_reading = classify(sample.page, PAGE);
         let page = if page_stable.starts_press(page_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(read_adc(&mut adc, &mut pins.page_pin).await, PAGE);
+            let again = classify(sample_one_pin(&mut adc, &mut pins.page_pin), PAGE);
             page_stable.confirm(page_reading, again)
         } else {
             page_stable.update(page_reading)
@@ -310,22 +393,81 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     }
 }
 
-/// Read the battery, returning `(millivolts, percent, aux_raw)`. `aux_raw`
-/// is the debug value reported as the aux channel: the raw ADC reading on
-/// the X4, the gauge voltage on the X3 (which has no aux ADC). On an I2C
-/// error the X3 reports a flat full battery rather than a spurious 0%.
+/// Read the cached battery telemetry without touching the ADC.
 #[cfg(not(feature = "device-x3"))]
-async fn read_power(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u8, u16) {
-    let aux = read_adc(adc, &mut pins.aux_pin).await;
-    (battery_mv(aux), battery_percent(aux), aux)
+fn cached_power(battery: &BatteryTracker) -> (u16, u8, u16) {
+    battery.cached()
 }
 
 #[cfg(feature = "device-x3")]
-async fn read_power(_adc: &mut BoardAdcDriver, _pins: &mut InputPins) -> (u16, u8, u16) {
+fn cached_power(_battery: &BatteryTracker) -> (u16, u8, u16) {
     let packed = CACHED_GAUGE.load(Ordering::Relaxed);
     let mv = packed as u16;
     let percent = (packed >> 16) as u8;
     (mv, percent, mv)
+}
+
+/// Power on the SAR ADC once, sample the battery channel (median-of-5 + EMA on
+/// X4; cached fuel gauge on X3) together with both button ladders, then power
+/// the SAR ADC back down.
+fn sample_all_with_battery(
+    adc: &mut BoardAdcDriver,
+    pins: &mut InputPins,
+    battery: &mut BatteryTracker,
+) -> (u16, u8, RawSample) {
+    sar_adc_power_on();
+    #[cfg(not(feature = "device-x3"))]
+    let (battery_mv, raw_percent, aux) = {
+        let mut readings = [0u16; 5];
+        for slot in readings.iter_mut() {
+            *slot = read_adc_blocking(adc, &mut pins.aux_pin);
+        }
+        battery.record_aux(median5(readings))
+    };
+    #[cfg(feature = "device-x3")]
+    let (battery_mv, raw_percent, aux) = cached_power(battery);
+    let nav = read_adc_blocking(adc, &mut pins.nav_pin);
+    let page = read_adc_blocking(adc, &mut pins.page_pin);
+    sar_adc_power_off();
+    (battery_mv, raw_percent, RawSample { aux, nav, page })
+}
+
+/// Fast path for the 15 ms empty poll: power on SAR ADC, read the two ladder
+/// channels via tight hardware-ready polling, and power SAR ADC back off.
+/// Placed in IRAM on X4 so 67 Hz idle wakes avoid flash-cache refill on the
+/// hot conversion loop.
+#[cfg_attr(not(feature = "device-x3"), esp_hal::ram)]
+fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) {
+    sar_adc_power_on();
+    let nav = read_adc_blocking(adc, &mut pins.nav_pin);
+    let page = read_adc_blocking(adc, &mut pins.page_pin);
+    sar_adc_power_off();
+    (nav, page)
+}
+
+fn sample_one_pin<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
+where
+    P: esp_hal::analog::adc::AdcChannel,
+    CS: AdcCalScheme<BoardAdc>,
+{
+    sar_adc_power_on();
+    let value = read_adc_blocking(adc, pin);
+    sar_adc_power_off();
+    value
+}
+
+#[cfg(not(feature = "device-x3"))]
+fn median5(mut v: [u16; 5]) -> u16 {
+    for i in 1..v.len() {
+        let key = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = key;
+    }
+    v[2]
 }
 
 /// X3 battery telemetry is deliberately independent of the 15 ms button
@@ -396,16 +538,10 @@ fn emit(button: Option<Button>, sample: RawSample, battery_mv: u16, battery_perc
 }
 
 /// The X4 senses battery through a 2x divider on the aux ADC. The X3 reads
-/// true voltage from its gauge, so these live only in the X4 build.
+/// true voltage from its gauge, so this lives only in the X4 build.
 #[cfg(not(feature = "device-x3"))]
 fn battery_mv(aux_mv: u16) -> u16 {
     aux_mv.saturating_mul(2)
-}
-
-#[cfg(not(feature = "device-x3"))]
-fn battery_percent(aux_mv: u16) -> u8 {
-    let mv = battery_mv(aux_mv).clamp(3300, 4200);
-    (((mv - 3300) as u32 * 100) / 900) as u8
 }
 
 fn log_input(button: Option<Button>, sample: RawSample) {
@@ -541,16 +677,47 @@ fn map_hardware(button: HardwareButton) -> Button {
     }
 }
 
-async fn read_adc<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
+#[cfg_attr(not(feature = "device-x3"), esp_hal::ram)]
+fn sar_adc_power_on() {
+    #[allow(unsafe_code)]
+    // SAFETY: `xpd_sar_force` is a 2-bit field (`0b11` = SW_ON).
+    APB_SARADC::regs()
+        .ctrl()
+        .modify(|_, w| unsafe { w.xpd_sar_force().bits(XPD_SAR_FORCE_ON) });
+    esp_hal::delay::Delay::new().delay_micros(SAR_SETTLE_US);
+}
+
+#[cfg_attr(not(feature = "device-x3"), esp_hal::ram)]
+fn sar_adc_power_off() {
+    // While Wi-Fi is active, hand SAR power back to the hardware FSM (`0b00`)
+    // rather than forcing SW_OFF (`0b10`), so radio RF/PWDET calibration on
+    // SAR2 is never blocked. Everywhere else (reading, light sleep, 1-hour
+    // standby), force SW_OFF so the SAR analog front-end draws zero quiescent
+    // current.
+    let mode = if light_sleep::wifi_active() {
+        XPD_SAR_BY_FSM
+    } else {
+        XPD_SAR_FORCE_OFF
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `xpd_sar_force` is a 2-bit field (`0b00` = FSM, `0b10` = SW_OFF).
+    APB_SARADC::regs()
+        .ctrl()
+        .modify(|_, w| unsafe { w.xpd_sar_force().bits(mode) });
+}
+
+#[cfg_attr(not(feature = "device-x3"), esp_hal::ram)]
+fn read_adc_blocking<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
 where
     P: esp_hal::analog::adc::AdcChannel,
     CS: AdcCalScheme<BoardAdc>,
 {
-    loop {
+    for _ in 0..ADC_POLL_MAX_ITERS {
         match adc.read_oneshot(pin) {
             Ok(value) => return value,
-            Err(nb::Error::WouldBlock) => Timer::after_micros(50).await,
+            Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
             Err(_) => return 0,
         }
     }
+    0
 }

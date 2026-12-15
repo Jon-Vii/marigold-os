@@ -64,12 +64,13 @@ pub(crate) fn rebuild_page_index(library: &mut ReaderStore) {
 }
 
 /// Update after appending blocks or marking the final block's paragraph end.
-/// Completed pages cannot change under these mutations. Revisit the trailing
-/// page because its available space (including its final gap) can change.
-/// Layout changes, removals, and edits to earlier blocks require a full rebuild.
+/// Revisit up to the last two pages so 1-pass widow/orphan and keep-with-next
+/// lookahead stays identical to a full rebuild. Layout changes, removals, and
+/// edits to earlier blocks require a full rebuild.
 pub(crate) fn extend_page_index(library: &mut ReaderStore) {
     let first_block = if library.page_count > 0 {
-        library.page_count -= 1;
+        let pop = library.page_count.min(2);
+        library.page_count -= pop;
         usize::from(library.pages[library.page_count].first_block)
     } else {
         0
@@ -98,14 +99,22 @@ pub(crate) fn flush_page_window(
     let text = library.text_len;
     let pages = library.page_count;
     let cut = if carry_incomplete && pages > 1 {
-        let first = usize::from(library.pages[pages - 1].first_block);
-        (first > 0 && first < blocks).then_some(first)
+        // When the trailing page has <= 2 blocks, widow/caption lookahead for
+        // the preceding page may still change once subsequent blocks arrive;
+        // carry two pages when possible so the boundary stays deterministic.
+        let cut_pages = if pages > 2 && library.pages[pages - 1].block_count <= 2 {
+            pages - 2
+        } else {
+            pages - 1
+        };
+        let first = usize::from(library.pages[cut_pages].first_block);
+        (first > 0 && first < blocks).then_some((first, cut_pages))
     } else {
         None
     };
-    if let Some(first) = cut {
+    if let Some((first, cut_pages)) = cut {
         library.block_count = first;
-        library.page_count = pages - 1;
+        library.page_count = cut_pages;
         library.text_len = library.blocks[first].text_offset as usize;
     }
     let ok = write(library);
@@ -113,7 +122,7 @@ pub(crate) fn flush_page_window(
     library.text_len = text;
     library.page_count = pages;
     if ok {
-        if let Some(first) = cut {
+        if let Some((first, _)) = cut {
             library.carry_last_page(first);
             rebuild_page_index(library);
         } else {

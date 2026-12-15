@@ -524,15 +524,19 @@ fn a_first_pass_marks_images_the_probe_sorts_and_the_second_pass_shows() {
             "{name}"
         );
     }
-    // A progressive JPEG, the start of a JPEG behind a PNG's name, and
-    // damaged images keep their alt text, and are not probed again.
-    for name in [
-        "progressive.jpg",
-        "fake.png",
-        "broken.png",
-        "renamed.png",
-        "endless.png",
-    ] {
+    // Progressive JPEGs (SOF2) are now probed as supported and placed.
+    assert_eq!(
+        place(&images, "../images/progressive.jpg", false),
+        ImagePlacement::Shown {
+            slot: slots[9],
+            block: (64, 48),
+            inline: Some((64, 48)),
+            inline_marked: false,
+        }
+    );
+    // The start of a JPEG behind a PNG's name and damaged images keep their
+    // alt text, and are not probed again.
+    for name in ["fake.png", "broken.png", "renamed.png", "endless.png"] {
         assert_eq!(
             place(&images, &format!("../images/{name}"), true),
             ImagePlacement::Missing,
@@ -643,7 +647,8 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
     reader_layout::rebuild_page_index(&mut store);
     assert_eq!(store.page_count, 1);
 
-    let mut metrics = custom_font::MetricCache::new();
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
     let mut fb = display::fb::Framebuffer::new();
     fb.set_frame(display::fb::FbFrame::Landscape);
     let mut drawn = Vec::new();
@@ -652,6 +657,7 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         |_, image| drawn.push((image.x, image.y, image.width, image.height, image.slot)),
     ));
@@ -675,6 +681,7 @@ fn the_custom_face_hands_image_blocks_to_the_image_drawer() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         ui::reading::draw_image_placeholder,
     ));
@@ -741,7 +748,8 @@ fn the_custom_face_stands_inline_images_in_their_lines() {
     reader_layout::rebuild_page_index(&mut store);
     assert_eq!(store.page_count, 1);
 
-    let mut metrics = custom_font::MetricCache::new();
+    let mut metrics = Box::new(custom_font::MetricCache::new());
+    let mut bitmaps = Box::new(custom_font::BitmapCache::new());
     let mut fb = display::fb::Framebuffer::new();
     fb.set_frame(display::fb::FbFrame::Landscape);
     let mut drawn = Vec::new();
@@ -750,6 +758,7 @@ fn the_custom_face_stands_inline_images_in_their_lines() {
         &mut fb,
         &store,
         &mut metrics,
+        &mut bitmaps,
         store.pages[0],
         |_, image| drawn.push((image.x, image.y, image.width, image.height, image.slot)),
     ));

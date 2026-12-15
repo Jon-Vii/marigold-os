@@ -14,9 +14,9 @@ use embedded_sdmmc::sdcard::CardType;
 use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
 use embedded_sdmmc::{Directory, Mode, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager};
 use esp_hal::gpio::Output;
-use esp_hal::spi::master::{Config as SpiConfig, SpiDmaBus};
+use esp_hal::spi::master::Config as SpiConfig;
 use esp_hal::time::Rate;
-use esp_hal::Async;
+use hal_ext::spi_dma::DirectSpiDmaBus;
 
 /// SD SPI-mode identification must run at 100-400 kHz; data transfer is
 /// specced to 25 MHz. The shared bus otherwise runs at the active panel's
@@ -353,7 +353,7 @@ where
     }
 }
 
-type SdSpi<'a> = SdSpiDevice<'a, SpiDmaBus<'static, Async>, Output<'static>>;
+type SdSpi<'a> = SdSpiDevice<'a, DirectSpiDmaBus<'static>, Output<'static>>;
 
 type SdCardDevice<'a> = CountingDevice<SdCard<SdSpi<'a>, SdDelay>>;
 pub(crate) type SdRoot<'a> = Directory<'a, SdCardDevice<'a>, StaticTime, 8, 8, 1>;
@@ -429,10 +429,22 @@ pub(crate) fn with_root<R>(
 
     esp_println::println!("sd: session exit");
     sd_cs.set_high();
+    clock_sd_idle(epd);
     let _ = epd
         .spi_mut()
         .apply_config(&SpiConfig::default().with_frequency(Rate::from_hz(DISPLAY_FREQ_HZ)));
     result
+}
+
+/// Clock two dummy `0xFF` bytes (16 cycles, above the SD SPI spec minimum of 8)
+/// with both chip selects high so the microSD card releases MISO and enters
+/// its low-power idle state. Must run while the bus is still at an in-spec SD
+/// clock rather than the panel's 40 MHz display rate.
+fn clock_sd_idle(epd: &mut Epd) {
+    let spi = epd.spi_mut();
+    let mut idle = [0xFFu8; 2];
+    let _ = BlockingSpiBus::transfer_in_place(spi, &mut idle);
+    let _ = BlockingSpiBus::flush(spi);
 }
 
 /// One SD acquire + open-root + callback. `assume_init` skips the init
@@ -554,7 +566,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     if card.num_bytes().is_err() {
         esp_println::println!("upload: card init failed");
         let exit = refuse_uploads_until_exit().await;
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     }
     card.spi(|device| {
@@ -568,7 +580,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         esp_println::println!("upload: volume open failed");
         let exit = refuse_uploads_until_exit().await;
         drop(volume_mgr);
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     };
     let raw_volume = volume.to_raw_volume();
@@ -577,7 +589,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         let exit = refuse_uploads_until_exit().await;
         let _ = volume_mgr.close_volume(raw_volume);
         drop(volume_mgr);
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     };
     let root = Directory::new(raw_root, &volume_mgr);
@@ -599,7 +611,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     drop(root);
     let _ = volume_mgr.close_volume(raw_volume);
     drop(volume_mgr);
-    finish_upload_session(epd, exit).await;
+    finish_upload_session(epd, sd_cs, exit).await;
 }
 
 fn open_books_dir<
@@ -688,7 +700,13 @@ where
     }
 }
 
-async fn finish_upload_session(epd: &mut Epd, exit: UploadSessionExit) {
+async fn finish_upload_session(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    exit: UploadSessionExit,
+) {
+    sd_cs.set_high();
+    clock_sd_idle(epd);
     let _ = epd
         .spi_mut()
         .apply_config(&SpiConfig::default().with_frequency(Rate::from_hz(DISPLAY_FREQ_HZ)));

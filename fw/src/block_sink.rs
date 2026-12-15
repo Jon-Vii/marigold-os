@@ -150,6 +150,9 @@ pub(crate) struct LibraryBlockSink<
     /// and its record says it continues a paragraph so the page draws it
     /// so (Project Gutenberg sets such a paragraph `unindent`).
     pub(crate) line_unindented: bool,
+    /// The preceding block (heading, scene break, or blockquote) suppresses
+    /// first-line indent on the next body paragraph.
+    pub(crate) suppress_next_indent: bool,
     /// The words of the last few justified lines, which a line left ragged
     /// or loose takes back to break again.
     pub(crate) window: LineWindow<'a>,
@@ -407,6 +410,7 @@ fn align_code(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -414,6 +418,7 @@ fn align_from_code(code: u8) -> TextAlign {
     match code {
         0 => TextAlign::Left,
         1 => TextAlign::Center,
+        3 => TextAlign::Right,
         _ => TextAlign::Justify,
     }
 }
@@ -464,6 +469,7 @@ pub(crate) struct CustomLineInkCursor {
     right: i16,
     settings: TypeSettings,
     style: FontStyle,
+    previous: Option<u16>,
 }
 
 impl CustomLineInkCursor {
@@ -473,12 +479,12 @@ impl CustomLineInkCursor {
             right: 0,
             settings,
             style: default_style,
+            previous: None,
         }
     }
 
-    fn reset_pair(&mut self) {}
-
-    fn push_metric(&mut self, metric: display::font::GlyphMetric) {
+    fn push_metric(&mut self, kern_fp: i16, metric: display::font::GlyphMetric) {
+        self.advance_fp += kern_fp as i32;
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
@@ -494,6 +500,7 @@ impl CustomLineInkCursor {
         let left = fixed_round(self.advance_fp);
         self.right = self.right.max(left.saturating_add(width as i16));
         self.advance_fp += i32::from(width) << 4;
+        self.previous = None;
     }
 
     fn push_piece(&mut self, join_fp: i32, piece: &InkPiece, style: FontStyle) {
@@ -501,6 +508,7 @@ impl CustomLineInkCursor {
         self.right = self.right.max(piece.right(end));
         self.advance_fp = end;
         self.style = style;
+        self.previous = piece.last;
     }
 
     fn width(&self) -> i16 {
@@ -522,6 +530,7 @@ where
         match &mut self.line_ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
+                let mut previous = cursor.previous;
                 crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
@@ -529,19 +538,20 @@ where
                     cursor.settings.size,
                     cursor.settings.weight,
                     cursor.style,
+                    &mut previous,
                     text,
-                    |style, metric| {
+                    |style, _, kern_fp, metric| {
                         if cursor.style != style {
-                            cursor.reset_pair();
                             cursor.style = style;
                         }
                         if let Some(metric) = metric {
-                            cursor.push_metric(metric);
+                            cursor.push_metric(kern_fp, metric);
                         } else {
                             cursor.push_fallback();
                         }
                     },
                 );
+                cursor.previous = previous;
             }
         }
     }
@@ -550,10 +560,22 @@ where
         self.line_ink.width()
     }
 
+    /// True before any visible text of the current paragraph has been placed.
+    fn at_paragraph_start(&self) -> bool {
+        self.line.is_empty()
+            && (self.library.block_count == 0
+                || self
+                    .library
+                    .block_paragraph_end
+                    .get(self.library.block_count.wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(true))
+    }
+
     /// The line in hand takes the first-line indent: it opens a paragraph,
     /// as it does while no line of its paragraph has flushed (the previous
-    /// block still closes one), unless a drop cap opens it, which stands in
-    /// the indent's place.
+    /// block still closes one), unless a drop cap, heading/break follower,
+    /// or CSS `text-indent: 0` suppresses it.
     fn line_takes_indent(&self) -> bool {
         !self.line_unindented
             && (self.library.block_count == 0
@@ -714,6 +736,18 @@ where
         align: TextAlign,
         paragraph_end: bool,
     ) -> Result<(), XhtmlError> {
+        self.push_block_with_indent(text, role, style, align, paragraph_end, false)
+    }
+
+    fn push_block_with_indent(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        no_indent: bool,
+    ) -> Result<(), XhtmlError> {
         #[cfg(feature = "bench-serial")]
         let _span = build_profile::Span::new(&build_profile::PARAGRAPHS);
         if self.stopped || self.interrupted {
@@ -738,7 +772,7 @@ where
             true => match self.ahead_of_text(text, role, style, align) {
                 Ahead::Text(text) => text,
                 Ahead::PlaceHeld(text, line_align) => {
-                    self.place_pending_inline(role, line_align);
+                    self.place_pending_inline(role, line_align, no_indent);
                     text
                 }
                 Ahead::CommitHeld(text) => {
@@ -757,6 +791,7 @@ where
             role,
             align,
             paragraph_end,
+            no_indent,
             Fragment::Text,
         );
         self.flush_if_full();
@@ -863,7 +898,7 @@ where
                 false => Ahead::CommitHeld(text),
             };
         }
-        if !self.will_place_text(text) {
+        if !self.will_place_text(text, role) {
             return Ahead::Text(text);
         }
         // The alignment the run will take: a typed scene break is centred.
@@ -889,11 +924,12 @@ where
     /// the sanitizer keeps it. Normalized and checked as the line builder
     /// will, on a frame of its own beside the line builder's, not under it.
     #[inline(never)]
-    fn will_place_text(&self, text: &str) -> bool {
+    fn will_place_text(&self, text: &str, role: TextRole) -> bool {
         let mut normalized = String::<MAX_READER_BLOCK_TEXT>::new();
         push_normalized(text, &mut normalized, true);
         trim_trailing_space(&mut normalized);
-        sanitize_preview_block(&mut normalized) && normalized.chars().any(|ch| !ch.is_whitespace())
+        sanitize_preview_block(&mut normalized, role, self.at_paragraph_start())
+            && normalized.chars().any(|ch| !ch.is_whitespace())
     }
 
     /// A paragraph of a book with images ended: images held back since its
@@ -941,7 +977,7 @@ where
         };
         match self.hold_image(shown, alt, floated) {
             Hold::Pending => {}
-            Hold::Inline => self.place_pending_inline(self.line_role, self.line_align),
+            Hold::Inline => self.place_pending_inline(self.line_role, self.line_align, false),
             Hold::Block(shown) => {
                 // No room to hold it: the block it would be.
                 let token = |out: &mut [u8]| {
@@ -1096,11 +1132,16 @@ where
     /// text in italics, and the spacing among them. `role` and `align` are
     /// the paragraph's.
     #[inline(never)]
-    fn place_pending_inline(&mut self, role: TextRole, align: TextAlign) {
+    fn place_pending_inline(&mut self, role: TextRole, align: TextAlign, no_indent: bool) {
         let mut pending = core::mem::take(&mut self.pending);
         // A drop cap starts its word: no space after it.
         let carried = pending.carried;
-        if carried && self.line.is_empty() {
+        if self.line.is_empty()
+            && (carried
+                || (matches!(role, TextRole::Body)
+                    && (no_indent || self.suppress_next_indent)
+                    && self.line_takes_indent()))
+        {
             self.line_unindented = true;
         }
         for (record, text) in pending.iter() {
@@ -1131,6 +1172,7 @@ where
                             role,
                             align,
                             false,
+                            no_indent,
                             Fragment::Alt,
                         );
                     }
@@ -1143,6 +1185,7 @@ where
                         role,
                         align,
                         false,
+                        no_indent,
                         Fragment::Text,
                     );
                 }
@@ -1185,7 +1228,16 @@ where
                 Held::Spacing { role, style, align } => (text, style, role, align),
             };
             self.flush_if_full();
-            push_styled_preview_fragment(self, text, style, role, align, true, Fragment::Text);
+            push_styled_preview_fragment(
+                self,
+                text,
+                style,
+                role,
+                align,
+                true,
+                false,
+                Fragment::Text,
+            );
             self.flush_if_full();
         }
         pending.clear();
@@ -1253,6 +1305,7 @@ where
         }
         self.pages_dirty = true;
         self.hyphen_run = 0;
+        self.suppress_next_indent = false;
         self.flush_if_full();
         true
     }
@@ -1303,6 +1356,7 @@ enum Fragment {
     Alt,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_styled_preview_fragment<
     D,
     T,
@@ -1316,6 +1370,7 @@ fn push_styled_preview_fragment<
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    no_indent: bool,
     fragment: Fragment,
 ) where
     D: embedded_sdmmc::BlockDevice,
@@ -1356,7 +1411,7 @@ fn push_styled_preview_fragment<
     let align = if fragment == Fragment::Alt {
         align
     } else {
-        if !sanitize_preview_block(&mut normalized) {
+        if !sanitize_preview_block(&mut normalized, role, sink.at_paragraph_start()) {
             sink.dropping_paragraph = !paragraph_end;
             sink.pending_space = false;
             return;
@@ -1394,6 +1449,12 @@ fn push_styled_preview_fragment<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
+        if matches!(role, TextRole::Body)
+            && (no_indent || sink.suppress_next_indent)
+            && sink.line_takes_indent()
+        {
+            sink.line_unindented = true;
+        }
     }
 
     // Hyphenation fills justified prose lines; headings, centred and ragged
@@ -1695,11 +1756,11 @@ fn push_window_piece<
     let restyle = (style != sink.line_style).then_some(style);
     let (piece, join) = match &mut sink.line_ink {
         LineInkCursor::BuiltIn(cursor) => cursor.push_word(space, restyle, text),
-        LineInkCursor::Custom(_) => {
+        LineInkCursor::Custom(cursor) => {
+            let previous = (sink.line_style, cursor.previous);
             let mut measure =
                 SinkMeasure::new(sink.root, sink.library, sink.font_metrics, sink.hyphenation);
             let piece = measure.piece(text, style, false);
-            let previous = (sink.line_style, None);
             let join = match line_was_empty {
                 true => 0,
                 false => measure.join(previous, space, style, piece.first),
@@ -2404,6 +2465,7 @@ where
         match ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
+                let mut previous = cursor.previous;
                 crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
@@ -2411,19 +2473,20 @@ where
                     cursor.settings.size,
                     cursor.settings.weight,
                     cursor.style,
+                    &mut previous,
                     text,
-                    |style, metric| {
+                    |style, _, kern_fp, metric| {
                         if cursor.style != style {
-                            cursor.reset_pair();
                             cursor.style = style;
                         }
                         if let Some(metric) = metric {
-                            cursor.push_metric(metric);
+                            cursor.push_metric(kern_fp, metric);
                         } else {
                             cursor.push_fallback();
                         }
                     },
                 );
+                cursor.previous = previous;
             }
         }
     }
@@ -2491,6 +2554,7 @@ where
         let started = Instant::now();
         let mut piece = InkPiece::default();
         if self.custom {
+            let mut previous = None;
             for run in text.split(SOFT_HYPHEN).chain(hyphen.then_some("-")) {
                 crate::custom_font::for_each_metric(
                     self.root,
@@ -2499,9 +2563,10 @@ where
                     self.settings.size,
                     self.settings.weight,
                     style,
+                    &mut previous,
                     run,
-                    |_, metric| match metric {
-                        Some(metric) => piece.push_metric(&metric),
+                    |_, drawn, kern_fp, metric| match metric {
+                        Some(metric) => piece.push_kerned_metric(drawn, kern_fp, &metric),
                         None => piece.push_fallback(),
                     },
                 );
@@ -2531,14 +2596,45 @@ where
         if !self.custom {
             return InkPiece::join_fp(self.settings, previous_style, previous, space, style, first);
         }
-        if !space {
-            return 0;
+        let mut join = 0;
+        let mut left = previous;
+        if space {
+            if let Some(prev) = left {
+                join += crate::custom_font::kerning_adjust_fp(
+                    self.root,
+                    self.library,
+                    &mut *self.metrics,
+                    self.settings.size,
+                    self.settings.weight,
+                    previous_style,
+                    prev,
+                    b' ' as u16,
+                ) as i32;
+            }
+            let index =
+                usize::from(reader_layout::style_marker_code(previous_style) as u8 - b'0') & 3;
+            if self.space_advances[index] == 0 {
+                self.space_advances[index] =
+                    self.piece(" ", previous_style, false).advance_fp.max(1);
+            }
+            join += self.space_advances[index];
+            left = Some(b' ' as u16);
         }
-        let index = usize::from(reader_layout::style_marker_code(previous_style) as u8 - b'0') & 3;
-        if self.space_advances[index] == 0 {
-            self.space_advances[index] = self.piece(" ", previous_style, false).advance_fp.max(1);
+        if style == previous_style {
+            if let (Some(left), Some(right)) = (left, first) {
+                join += crate::custom_font::kerning_adjust_fp(
+                    self.root,
+                    self.library,
+                    &mut *self.metrics,
+                    self.settings.size,
+                    self.settings.weight,
+                    previous_style,
+                    left,
+                    right,
+                ) as i32;
+            }
         }
-        self.space_advances[index]
+        join
     }
 
     fn space(&mut self, style: FontStyle) -> i16 {
@@ -2546,14 +2642,10 @@ where
             return ui::reading::word_space_width(self.settings, style);
         }
         // As the SD font's justified drawing takes it.
-        let width = |piece: InkPiece| {
-            piece
-                .right(piece.advance_fp)
-                .max(fixed_ceil(piece.advance_fp))
-        };
-        let wide = self.piece(" x", style, false);
-        let narrow = self.piece("x", style, false);
-        width(wide).saturating_sub(width(narrow))
+        let piece = self.piece(" ", style, false);
+        piece
+            .right(piece.advance_fp)
+            .max(fixed_ceil(piece.advance_fp))
     }
 
     fn breaks(&mut self, word: &str, out: &mut heapless::Vec<WordBreak, MAX_WORD_BREAKS>) {
@@ -2661,6 +2753,10 @@ where
             sink.library.mark_last_block_unindented();
         }
         sink.line_unindented = false;
+    }
+    if pushed {
+        sink.suppress_next_indent =
+            ui::reading::suppresses_following_indent(role, align, line.as_str());
     }
     sink.pages_dirty = true;
     sink.hyphen_run = if sink.line_hyphenated && !paragraph_end {
@@ -2852,9 +2948,13 @@ fn is_epub_titlepage_label(text: &str) -> bool {
         || lower.eq("release date")
         || lower.eq("original publication")
         || lower.starts_with("most recently updated")
-        || lower.starts_with("other information")
-        || lower.starts_with("other formats")
-        || lower.starts_with("credits")
+        || lower.eq("other information")
+        || lower.starts_with("other information:")
+        || lower.starts_with("other information and formats")
+        || lower.eq("other formats")
+        || lower.starts_with("other formats:")
+        || lower.eq("credits")
+        || lower.starts_with("credits:")
         || lower.starts_with("produced by")
         || lower.starts_with("transcribed from")
         || lower.starts_with("project gutenberg")
@@ -2864,13 +2964,20 @@ fn is_epub_titlepage_label(text: &str) -> bool {
 /// Out of line: its copy of the block sits on its own frame for the check,
 /// not on the line builder's for the whole of a run's placement.
 #[inline(never)]
-fn sanitize_preview_block<const N: usize>(block: &mut String<N>) -> bool {
+fn sanitize_preview_block<const N: usize>(
+    block: &mut String<N>,
+    role: TextRole,
+    at_paragraph_start: bool,
+) -> bool {
     trim_trailing_space(block);
     trim_leading_space(block);
     if block.is_empty() {
         return false;
     }
-    if is_epub_titlepage_label(block) || contains_gutenberg_metadata(block.as_str()) {
+    let check_titlepage_label = matches!(role, TextRole::Body) && at_paragraph_start;
+    if (check_titlepage_label && is_epub_titlepage_label(block))
+        || contains_gutenberg_metadata(block.as_str())
+    {
         return false;
     }
     if is_decorative_separator(block.as_str()) {
@@ -2882,7 +2989,9 @@ fn sanitize_preview_block<const N: usize>(block: &mut String<N>) -> bool {
             normalize_decorative_separator(block);
             return true;
         }
-        if is_epub_titlepage_label(rest) || contains_gutenberg_metadata(rest) {
+        if (check_titlepage_label && is_epub_titlepage_label(rest))
+            || contains_gutenberg_metadata(rest)
+        {
             return false;
         }
     }

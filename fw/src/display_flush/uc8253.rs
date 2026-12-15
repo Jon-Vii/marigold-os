@@ -26,7 +26,7 @@ use display::epd::uc8253::{
 };
 use display::epd::{RefreshMode, SpiOp};
 use display::fb::Framebuffer;
-use display::{BAND_BYTES, BAND_ROWS, HEIGHT, ROW_BYTES};
+use display::{BAND_BYTES, BAND_ROWS, FB_BYTES, HEIGHT};
 use embassy_time::{Instant, Timer};
 // riscv32imc has no CAS; portable-atomic provides plain load/store here.
 use portable_atomic::{AtomicBool, Ordering};
@@ -65,18 +65,16 @@ pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn flush(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     _screen_on: bool,
     mode: RefreshMode,
     prev_staged: bool,
     _quick_allowed: bool,
 ) -> Result<(), PanelError> {
-    flush_with(epd, fb, prev_fb, tx_band, mode, prev_staged, false).await
+    flush_with(epd, fb, prev_fb, mode, prev_staged, false).await
 }
 
 /// [`flush`] for a frame [`stage_frame`] already wrote to the new plane:
@@ -84,25 +82,22 @@ pub(crate) async fn flush(
 /// prestaged) before the refresh. Full and FastClean, and an unpowered
 /// Fast promoted to FastClean, write their planes as always. The X3 has no
 /// quick waveform, so `quick_allowed` changes nothing here.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn flush_staged(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     _screen_on: bool,
     mode: RefreshMode,
     prev_staged: bool,
     _quick_allowed: bool,
 ) -> Result<(), PanelError> {
-    flush_with(epd, fb, prev_fb, tx_band, mode, prev_staged, true).await
+    flush_with(epd, fb, prev_fb, mode, prev_staged, true).await
 }
 
 async fn flush_with(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     mode: RefreshMode,
     prev_staged: bool,
     new_staged: bool,
@@ -123,7 +118,6 @@ async fn flush_with(
         epd,
         fb,
         prev_fb,
-        tx_band,
         plan.effective_mode,
         plan.steps,
         &mut || true,
@@ -140,40 +134,18 @@ async fn flush_with(
 pub(crate) async fn stage_frame(
     epd: &mut Epd,
     fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     mut go_on: impl FnMut() -> bool,
 ) -> Result<bool, PanelError> {
-    execute_steps(
-        epd,
-        fb,
-        fb,
-        tx_band,
-        RefreshMode::Fast,
-        STAGE_NEW_STEPS,
-        &mut go_on,
-    )
-    .await
+    execute_steps(epd, fb, fb, RefreshMode::Fast, STAGE_NEW_STEPS, &mut go_on).await
 }
 
 /// Stage the just-shown frame into DTM1 ("old" RAM) so the next fast turn's
 /// diff base is loaded off the critical path. The X4's `prestage_previous`
 /// analogue (RED RAM there, DTM1 here).
-pub(crate) async fn prestage_previous(
-    epd: &mut Epd,
-    fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
-) -> Result<(), PanelError> {
-    execute_steps(
-        epd,
-        fb,
-        fb,
-        tx_band,
-        RefreshMode::Fast,
-        PRESTAGE_STEPS,
-        &mut || true,
-    )
-    .await
-    .map(|_| ())
+pub(crate) async fn prestage_previous(epd: &mut Epd, fb: &Framebuffer) -> Result<(), PanelError> {
+    execute_steps(epd, fb, fb, RefreshMode::Fast, PRESTAGE_STEPS, &mut || true)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
@@ -205,7 +177,6 @@ async fn execute_steps(
     epd: &mut Epd,
     fb: &Framebuffer,
     prev_fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     mode: RefreshMode,
     steps: &[FlushStep],
     go_on: &mut dyn FnMut() -> bool,
@@ -230,10 +201,8 @@ async fn execute_steps(
                         fill_plane(epd, command, 0xFF).await?;
                         true
                     }
-                    FrameSource::Current => send_plane(epd, command, fb, tx_band, go_on).await?,
-                    FrameSource::Previous => {
-                        send_plane(epd, command, prev_fb, tx_band, go_on).await?
-                    }
+                    FrameSource::Current => send_plane(epd, command, fb, go_on).await?,
+                    FrameSource::Previous => send_plane(epd, command, prev_fb, go_on).await?,
                 };
             }
             FlushStep::DataStop => epd.command(CMD_DATA_STOP, &[]).await?,
@@ -322,7 +291,6 @@ async fn send_plane(
     epd: &mut Epd,
     ram_cmd: u8,
     fb: &Framebuffer,
-    tx_band: &mut [u8; BAND_BYTES],
     go_on: &mut dyn FnMut() -> bool,
 ) -> Result<bool, PanelError> {
     epd.begin_ram_write(ram_cmd).await?;
@@ -333,8 +301,15 @@ async fn send_plane(
             result = Ok(false);
             break;
         }
-        let len = fill_transformed_band(fb, y, tx_band);
-        if let Err(err) = epd.ram_chunk(&tx_band[..len]).await {
+        if let Err(err) = epd
+            .ram_chunk_with(|buf| {
+                let band: &mut [u8; BAND_BYTES] = (&mut buf[..BAND_BYTES])
+                    .try_into()
+                    .expect("DMA TX buffer fits one band");
+                fill_transformed_band(fb, y, band)
+            })
+            .await
+        {
             result = Err(err);
             break;
         }
@@ -344,20 +319,27 @@ async fn send_plane(
     Ok(result?)
 }
 
-/// Fill a RAM plane with a constant byte (0xFF = white), row by row.
+/// Fill a RAM plane with a constant byte (0xFF = white), a band at a time.
 ///
 /// Deliberately does NOT send DATA_STOP, for the same reason as `send_plane`
 /// above: callers add it where the reference driver does.
 async fn fill_plane(epd: &mut Epd, ram_cmd: u8, fill: u8) -> Result<(), PanelError> {
-    let mut row = [0u8; ROW_BYTES];
-    row.fill(fill);
     epd.begin_ram_write(ram_cmd).await?;
+    let mut remaining = FB_BYTES;
     let mut result = Ok(());
-    for _ in 0..HEIGHT {
-        if let Err(err) = epd.ram_chunk(&row).await {
+    while remaining > 0 {
+        let chunk = remaining.min(BAND_BYTES);
+        if let Err(err) = epd
+            .ram_chunk_with(|buf| {
+                buf[..chunk].fill(fill);
+                chunk
+            })
+            .await
+        {
             result = Err(err);
             break;
         }
+        remaining -= chunk;
     }
     epd.end_ram_write();
     Ok(result?)

@@ -46,6 +46,7 @@ struct Expect {
     font_weight: Option<String>,
     font_family: Option<String>,
     alignment: Option<String>,
+    margins: Option<String>,
     sleeping: Option<bool>,
     library_count: Option<u16>,
     firmware_count: Option<u16>,
@@ -164,6 +165,15 @@ impl Scenario {
                 return Err(format!(
                     "expected alignment {expected:?}, got {:?}",
                     state.alignment
+                ));
+            }
+        }
+        if let Some(margins) = &self.expect.margins {
+            let expected = parse_margins(margins)?;
+            if state.margins != expected {
+                return Err(format!(
+                    "expected margins {expected:?}, got {:?}",
+                    state.margins
                 ));
             }
         }
@@ -427,6 +437,15 @@ fn parse_alignment(value: &str) -> Result<display::font::Alignment, String> {
         "Justified" | "justified" => Ok(display::font::Alignment::Justified),
         "Left" | "left" => Ok(display::font::Alignment::Left),
         _ => Err(format!("unknown alignment: {value}")),
+    }
+}
+
+fn parse_margins(value: &str) -> Result<display::font::Margins, String> {
+    match value {
+        "Narrow" | "narrow" => Ok(display::font::Margins::Narrow),
+        "Book" | "book" => Ok(display::font::Margins::Book),
+        "Wide" | "wide" => Ok(display::font::Margins::Wide),
+        _ => Err(format!("unknown margins: {value}")),
     }
 }
 

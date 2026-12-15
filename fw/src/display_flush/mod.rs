@@ -12,8 +12,7 @@
 //! for `crate::next_page`.
 
 use esp_hal::gpio::{Input, Output};
-use esp_hal::spi::master::SpiDmaBus;
-use esp_hal::Async;
+use hal_ext::spi_dma::DirectSpiDmaBus;
 
 #[cfg(not(feature = "device-x3"))]
 mod ssd1677;
@@ -30,14 +29,14 @@ pub(crate) use uc8253::{
 };
 
 pub(crate) type Epd = hal_ext::spi_dma::EpdBus<
-    SpiDmaBus<'static, Async>,
+    DirectSpiDmaBus<'static>,
     Output<'static>,
     Output<'static>,
     Input<'static>,
     Output<'static>,
 >;
 
-pub(crate) type SpiError = <SpiDmaBus<'static, Async> as embedded_hal_async::spi::ErrorType>::Error;
+pub(crate) type SpiError = <DirectSpiDmaBus<'static> as embedded_hal_async::spi::ErrorType>::Error;
 
 #[allow(dead_code)]
 #[derive(Debug)]

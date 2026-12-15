@@ -9,6 +9,7 @@ pub const FONT_PACK_KERNING_BYTES: usize = 6;
 pub const FONT_PACK_MAX_NAME_BYTES: usize = 63;
 pub const FONT_PACK_DIR: &str = "FONTS";
 pub const FONT_PACK_FILE: &str = "CUSTOM.FNT";
+pub const MAX_CUSTOM_FONTS: usize = 8;
 pub const FONT_PACK_FACE_REGULAR: u8 = 0;
 pub const FONT_PACK_FACE_ITALIC: u8 = 1;
 pub const FONT_PACK_FACE_BOLD: u8 = 2;
@@ -146,6 +147,26 @@ impl FontPackFaceRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontPackKerningRecord {
+    pub left: u16,
+    pub right: u16,
+    pub adjust_fp: i16,
+}
+
+impl FontPackKerningRecord {
+    pub fn decode(input: &[u8]) -> Result<Self, FontPackError> {
+        if input.len() < FONT_PACK_KERNING_BYTES {
+            return Err(FontPackError::BufferTooSmall);
+        }
+        Ok(Self {
+            left: read_u16(input, 0)?,
+            right: read_u16(input, 2)?,
+            adjust_fp: read_u16(input, 4)? as i16,
+        })
+    }
+}
+
 pub fn font_pack_codepoint_index(codepoint: u16) -> Option<usize> {
     let mut offset = 0usize;
     for &(start, end) in FONT_PACK_RANGES {
@@ -243,5 +264,25 @@ mod tests {
         assert_eq!(font_pack_codepoint_index(0x00A0), Some(95));
         assert_eq!(font_pack_codepoint_index(0x25FF), Some(1630));
         assert_eq!(font_pack_codepoint_index(0x007F), None);
+    }
+
+    #[test]
+    fn decodes_kerning_record() {
+        let mut raw = [0u8; FONT_PACK_KERNING_BYTES];
+        raw[0..2].copy_from_slice(&(b'A' as u16).to_le_bytes());
+        raw[2..4].copy_from_slice(&(b'V' as u16).to_le_bytes());
+        raw[4..6].copy_from_slice(&(-24i16).to_le_bytes());
+        assert_eq!(
+            FontPackKerningRecord::decode(&raw),
+            Ok(FontPackKerningRecord {
+                left: b'A' as u16,
+                right: b'V' as u16,
+                adjust_fp: -24,
+            })
+        );
+        assert_eq!(
+            FontPackKerningRecord::decode(&raw[..5]),
+            Err(FontPackError::BufferTooSmall)
+        );
     }
 }

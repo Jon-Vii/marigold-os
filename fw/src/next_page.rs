@@ -15,61 +15,39 @@
 //! RED RAM. When the press's render arrives and is for the same frame, the
 //! task starts the refresh at once (`display_flush::flush_staged`).
 //!
+//! Both built-in faces and SD-card custom font packs are staged (pages with
+//! images stay with their own render). Custom-font staging checks
+//! `BUTTON_PRESSES` before each line and each BW band so a press is never
+//! held up, while also warming the persistent glyph bitmap cache ahead of
+//! the turn.
+//!
 //! The same frame means three things, all checked when the render arrives:
 //!
 //! - The request's [`app_core::ReadingPageKey`] equals the staged one.
-//!   Those are the only request fields the page reads; the rest differ
-//!   from press to press.
-//! - The store's [`ReaderStore::fingerprint`] equals the one taken when
-//!   the page was staged, so nothing the page reads from the store has
-//!   changed: not a page, block, text byte, layout, book index, seed run,
-//!   status, or font pack. This is what makes every store mutation (an
-//!   idle preparation step, an image decode, a catalog or chapter load, a
-//!   relayout, a different book) invalidate the stage without having to be
-//!   listed, and it is taken after the render's own window loads, so it
-//!   sees the store that render would draw from.
+//! - The store's page-scoped [`ReaderStore::page_fingerprint`] equals the one
+//!   taken when the page was staged, covering every field rendering that page
+//!   (body + footer) reads while ignoring unrelated background spines being
+//!   prepared for later chapters.
 //! - `fb` and BW RAM still hold what staging wrote. They are written only
 //!   by renders, the loading plate and the sleep screen, each of which
 //!   drops the stage ([`NextPage::forget`] or [`NextPage::take`]), and by
 //!   staging itself.
-//!
-//! Given those, the press's render would draw the frame staging drew: it
-//! is the same code (`views::render` draws a reading page through
-//! `views::render_sd_reading_while`) over the same inputs, and a page is
-//! only staged when that code draws it from RAM alone
-//! (`views::page_can_be_staged`).
-//!
-//! Staging never holds up a press for long. It starts only when no
-//! command is queued, and gives way to any press counted since the app
-//! made its prediction: the draw asks before each line, the BW write before
-//! each band (and also stops for any queued command). A press is therefore
-//! handled within a line's draw, a band's transfer, or one store
-//! fingerprint (`bench: stage digest_us`) of when it would be otherwise.
-//! The input task runs at interrupt priority, so the count moves even while
-//! the draw holds the thread executor. An abandoned stage leaves BW RAM
-//! part written, which no flush relies on.
-//!
-//! Idle preparation changes the store. After each idle step the staged
-//! page is checked against the store and dropped if the store moved, so a
-//! press during preparation finds nothing staged and pays nothing for a
-//! check that would fail. The page is drawn again once preparation has
-//! nothing left to do, not after every step, each of which could undo it.
 
+#[path = "next_page/state.rs"]
+mod state;
+
+use crate::custom_font::{BitmapCache, MetricCache};
 use crate::display_flush::{self, Epd};
 use crate::reader_store::ReaderStore;
 use crate::{BUTTON_PRESSES, DISPLAY_COMMANDS, STORAGE_COMMANDS};
-use app_core::{ReadingPageKey, RenderRequest};
+use app_core::RenderRequest;
 use core::sync::atomic::Ordering;
 use display::fb::Framebuffer;
-use display::BAND_BYTES;
 use embassy_time::Instant;
+use esp_hal::gpio::Output;
 
-/// The render the app last offered and the press count it was made at.
-#[derive(Clone, Copy)]
-struct Offer {
-    request: RenderRequest,
-    presses: Presses,
-}
+pub(crate) use state::StageUse;
+use state::{StageState, Staged};
 
 /// A `BUTTON_PRESSES` reading.
 #[derive(Clone, Copy)]
@@ -82,96 +60,41 @@ impl Presses {
     }
 }
 
-/// What `fb` and BW RAM hold while a page is staged.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Staged {
-    page: ReadingPageKey,
-    store: u64,
-}
-
-/// How a render used what was staged, for the `bench: render` line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StageUse {
-    /// `fb` and BW RAM hold the frame: no render, no BW write.
-    Hit,
-    /// Nothing was staged.
-    Nothing,
-    /// Another page was staged.
-    OtherPage,
-    /// The page was staged, but the store has changed since.
-    StoreChanged,
-}
-
-impl StageUse {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Hit => "hit",
-            Self::Nothing => "none",
-            Self::OtherPage => "other_page",
-            Self::StoreChanged => "store_changed",
-        }
-    }
-}
-
 pub(crate) struct NextPage {
-    offer: Option<Offer>,
-    staged: Option<Staged>,
-    /// Idle preparation has run since the offer: stage again only once it
-    /// has finished.
-    after_idle: bool,
+    state: StageState,
 }
 
 impl NextPage {
     pub(crate) const fn new() -> Self {
         Self {
-            offer: None,
-            staged: None,
-            after_idle: false,
+            state: StageState::new(),
         }
     }
 
     /// `DisplayCommand::StageNext`.
     pub(crate) fn offer(&mut self, request: RenderRequest, presses: u32) {
-        self.offer = request.reading_page_key().is_some().then_some(Offer {
-            request,
-            presses: Presses(presses),
-        });
-        self.after_idle = false;
+        self.state.offer(request, presses);
     }
 
     /// `fb` or BW RAM now hold something else (the loading plate, the
     /// sleep screen), or the reader has left: drop the stage and the offer.
     pub(crate) fn forget(&mut self) {
-        self.offer = None;
-        self.staged = None;
+        self.state.forget();
     }
 
-    /// An idle preparation step ran and may have changed the store. Drop
-    /// the staged page if it did, now rather than on the press: a press
-    /// then finds nothing staged and pays nothing for the check. A press
-    /// already counted drops it without the check, which would only delay
-    /// that press.
+    /// An idle preparation step ran and may have changed the store. Keep the
+    /// staged page whenever its page-scoped fingerprint still matches (true
+    /// for background spines outside this page's section/chapter), and drop
+    /// it immediately if the staged page's own data moved or a press arrived.
     pub(crate) fn idle_ran(&mut self, store: &ReaderStore) {
-        self.after_idle = true;
-        let Some(staged) = self.staged else {
-            return;
-        };
-        if !self.offer.is_some_and(|offer| offer.presses.current()) {
-            self.forget();
-        } else if store.fingerprint() != staged.store {
-            self.staged = None;
-        }
+        let current_presses = BUTTON_PRESSES.load(Ordering::Relaxed);
+        self.state
+            .idle_ran(current_presses, |page| store.page_fingerprint(page));
     }
 
-    /// Whether there is staging to do once the task is quiet: an offer not
-    /// yet staged. Not while idle preparation that has begun since the
-    /// offer still has steps to run, since each could undo it.
+    /// Whether there is staging to do once the task is quiet.
     pub(crate) fn due(&self, idle_pending: bool) -> bool {
-        let Some(offer) = self.offer else {
-            return false;
-        };
-        self.staged.map(|staged| staged.page) != offer.request.reading_page_key()
-            && !(self.after_idle && idle_pending)
+        self.state.due(idle_pending)
     }
 
     /// A render arrived: whether `fb` and BW RAM already hold the frame it
@@ -184,48 +107,50 @@ impl NextPage {
         store: &ReaderStore,
         panel_ready: bool,
     ) -> StageUse {
-        self.offer = None;
-        let Some(staged) = self.staged.take().filter(|_| panel_ready) else {
-            return StageUse::Nothing;
-        };
-        if request.reading_page_key() != Some(staged.page) {
-            StageUse::OtherPage
-        } else if store.fingerprint() != staged.store {
-            StageUse::StoreChanged
-        } else {
-            StageUse::Hit
-        }
+        self.state
+            .take(request, panel_ready, |page| store.page_fingerprint(page))
     }
 
     /// Stage the offered page if it can be: draw it into `fb` and write it
     /// to BW RAM. `panel_ready` says the panel shows a settled frame that
     /// RED RAM and `prev_fb` both hold. False when the panel did not take
     /// the write, so the caller stops trusting RED RAM as well.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn stage(
         &mut self,
         epd: &mut Epd,
+        sd_cs: &mut Output<'static>,
         fb: &mut Framebuffer,
-        tx_band: &mut [u8; BAND_BYTES],
         store: &ReaderStore,
+        font_metrics: &mut MetricCache,
+        font_bitmaps: &mut BitmapCache,
         panel_ready: bool,
     ) -> bool {
-        let Some(drawn) = self.draw(fb, store, panel_ready) else {
+        let Some(drawn) = self.draw(
+            epd,
+            sd_cs,
+            fb,
+            store,
+            font_metrics,
+            font_bitmaps,
+            panel_ready,
+        ) else {
             return true;
         };
         let started = Instant::now();
-        let written = display_flush::stage_frame(epd, fb, tx_band, || {
+        let written = display_flush::stage_frame(epd, fb, || {
             drawn.presses.current() && DISPLAY_COMMANDS.is_empty() && STORAGE_COMMANDS.is_empty()
         })
         .await;
         let bw_ms = started.elapsed().as_millis();
         let ok = matches!(written, Ok(true));
         if ok {
-            self.staged = Some(drawn.staged);
+            self.state.staged = Some(drawn.staged);
         } else if written.is_err() || !drawn.presses.current() {
             // A press moved the reader on, or the panel failed the write;
             // a command alone leaves the offer to be staged again once the
             // task is quiet.
-            self.offer = None;
+            self.state.offer = None;
         }
         esp_println::println!(
             "bench: stage page={} ok={} step=bw render_ms={} digest_us={} bw_ms={} t_ms={}",
@@ -243,19 +168,25 @@ impl NextPage {
     /// Out of line, so the display task's future does not carry the page
     /// draw's frame or the offer across the BW write.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
+        epd: &mut Epd,
+        sd_cs: &mut Output<'static>,
         fb: &mut Framebuffer,
         store: &ReaderStore,
+        font_metrics: &mut MetricCache,
+        font_bitmaps: &mut BitmapCache,
         panel_ready: bool,
     ) -> Option<Drawn> {
-        let offer = self.offer.take()?;
+        let offer = self.state.offer.take()?;
         let key = offer.request.reading_page_key()?;
-        if !offer.presses.current() {
+        let presses = Presses(offer.presses);
+        if !presses.current() {
             return None;
         }
-        self.offer = Some(offer);
-        self.staged = None;
+        self.state.offer = Some(offer);
+        self.state.staged = None;
         let reason = if !panel_ready {
             Some("panel")
         } else if !crate::views::page_can_be_staged(offer.request, store) {
@@ -265,7 +196,7 @@ impl NextPage {
         };
         if let Some(reason) = reason {
             // Not this page; the next settled render offers another.
-            self.offer = None;
+            self.state.offer = None;
             esp_println::println!(
                 "bench: stage page={} ok=false step=check reason={}",
                 key.page,
@@ -274,10 +205,24 @@ impl NextPage {
             return None;
         }
         let started = Instant::now();
-        if !crate::views::render_sd_reading_while(fb, offer.request, store, || {
-            offer.presses.current()
-        }) {
-            self.offer = None;
+        let finished = if crate::views::custom_face_on_card(offer.request, store) {
+            crate::sd_session::with_root(epd, sd_cs, |root| {
+                crate::views::render_custom_sd_reading_while(
+                    fb,
+                    offer.request,
+                    store,
+                    font_metrics,
+                    font_bitmaps,
+                    root,
+                    || presses.current(),
+                )
+            })
+            .unwrap_or(false)
+        } else {
+            crate::views::render_sd_reading_while(fb, offer.request, store, || presses.current())
+        };
+        if !finished {
+            self.state.offer = None;
             esp_println::println!(
                 "bench: stage page={} ok=false step=render render_ms={} t_ms={}",
                 key.page,
@@ -288,9 +233,9 @@ impl NextPage {
         }
         let render_ms = started.elapsed().as_millis();
         let digest_start = Instant::now();
-        let fingerprint = store.fingerprint();
+        let fingerprint = store.page_fingerprint(key.page);
         Some(Drawn {
-            presses: offer.presses,
+            presses,
             staged: Staged {
                 page: key,
                 store: fingerprint,
@@ -315,18 +260,38 @@ struct Drawn {
 /// it with `prev_fb`, which holds the staged frame the panel now shows.
 /// Gives way to a press like staging does.
 #[cfg(feature = "bench-serial")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_staged(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
     fb: &mut Framebuffer,
     prev_fb: &Framebuffer,
     request: RenderRequest,
     store: &ReaderStore,
+    font_metrics: &mut MetricCache,
+    font_bitmaps: &mut BitmapCache,
 ) {
     let presses = Presses(BUTTON_PRESSES.load(Ordering::Relaxed));
     let started = Instant::now();
-    // The render the press would have made takes this path too: a staged
-    // page never reads the card.
-    let card = crate::views::reader_reads_card(request, store);
-    if !crate::views::render_sd_reading_while(fb, request, store, || presses.current()) {
+    let has_images = crate::views::reader_page_has_images(request, store);
+    let custom = crate::views::custom_face_on_card(request, store);
+    let finished = if custom {
+        crate::sd_session::with_root(epd, sd_cs, |root| {
+            crate::views::render_custom_sd_reading_while(
+                fb,
+                request,
+                store,
+                font_metrics,
+                font_bitmaps,
+                root,
+                || presses.current(),
+            )
+        })
+        .unwrap_or(false)
+    } else {
+        crate::views::render_sd_reading_while(fb, request, store, || presses.current())
+    };
+    if !finished {
         esp_println::println!(
             "bench: stage_check page={} done=false t_ms={}",
             request.page,
@@ -342,9 +307,9 @@ pub(crate) fn check_staged(
     esp_println::println!(
         "bench: stage_check page={} done=true match={} first_diff={} card={} check_ms={} t_ms={}",
         request.page,
-        first_diff.is_none() && !card,
+        first_diff.is_none() && !has_images,
         first_diff.map_or(-1, |at| at as i64),
-        card,
+        custom || has_images,
         started.elapsed().as_millis(),
         Instant::now().as_millis(),
     );

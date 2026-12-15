@@ -1,42 +1,45 @@
-//! Bounded bitmap working set. FAT reads stay with the font-file adapter;
-//! incomplete reads never become cache hits.
+//! Persistent LRU glyph bitmap working set. FAT reads stay with the
+//! font-file adapter; incomplete reads never become cache hits.
 
-const ARENA_BYTES: usize = 2048;
-const SLOTS: usize = 32;
+pub(crate) const ARENA_BYTES: usize = 6144;
+pub(crate) const SLOTS: usize = 128;
 
-#[derive(Clone, Copy)]
-struct Entry {
-    offset: u32,
-    start: u16,
-    len: u16,
-}
+const _: () = assert!(ARENA_BYTES <= u16::MAX as usize);
+const _: () = assert!(SLOTS <= u8::MAX as usize);
 
-const EMPTY: Entry = Entry {
-    offset: 0,
-    start: 0,
-    len: 0,
-};
-
-pub(super) struct BitmapCache {
+pub(crate) struct BitmapCache {
     identity: u64,
     bytes: [u8; ARENA_BYTES],
-    entries: [Entry; SLOTS],
-    next_byte: usize,
-    next_slot: usize,
+    offsets: [u32; SLOTS],
+    starts: [u16; SLOTS],
+    lens: [u16; SLOTS],
+    ticks: [u16; SLOTS],
+    next_byte: u16,
+    clock: u16,
 }
 
 impl BitmapCache {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             identity: 0,
             bytes: [0; ARENA_BYTES],
-            entries: [EMPTY; SLOTS],
+            offsets: [0; SLOTS],
+            starts: [0; SLOTS],
+            lens: [0; SLOTS],
+            ticks: [0; SLOTS],
             next_byte: 0,
-            next_slot: 0,
+            clock: 0,
         }
     }
 
-    pub(super) fn get_or_load(
+    pub(crate) fn clear(&mut self) {
+        self.identity = 0;
+        self.lens.fill(0);
+        self.next_byte = 0;
+        self.clock = 0;
+    }
+
+    pub(crate) fn get_or_load(
         &mut self,
         identity: u64,
         offset: u32,
@@ -50,46 +53,120 @@ impl BitmapCache {
             return None;
         }
         if self.identity != identity {
-            self.entries.fill(EMPTY);
-            self.next_byte = 0;
-            self.next_slot = 0;
+            self.clear();
             self.identity = identity;
         }
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|e| e.offset == offset && usize::from(e.len) == len)
-        {
-            let start = usize::from(entry.start);
-            return Some(&self.bytes[start..start + len]);
-        }
-        let start = if self.next_byte + len > ARENA_BYTES {
-            0
-        } else {
-            self.next_byte
-        };
-        let end = start + len;
-        // Invalidate before loading: even a failed read may overwrite bytes.
-        for entry in &mut self.entries {
-            let occupied_start = usize::from(entry.start);
-            let occupied_end = occupied_start + usize::from(entry.len);
-            if occupied_start < end && start < occupied_end {
-                *entry = EMPTY;
+        for i in 0..SLOTS {
+            if usize::from(self.lens[i]) == len && self.offsets[i] == offset {
+                let tick = self.next_tick();
+                self.ticks[i] = tick;
+                let start = usize::from(self.starts[i]);
+                return Some(&self.bytes[start..start + len]);
             }
         }
+        if usize::from(self.next_byte) + len > ARENA_BYTES {
+            self.reclaim_for(len);
+        }
+        let start = usize::from(self.next_byte);
+        let end = start + len;
+        // Load into the free tail before installing metadata so a failed read
+        // never corrupts a live entry or becomes a cache hit.
         load(&mut self.bytes[start..end])?;
         let slot = self
-            .entries
+            .lens
             .iter()
-            .position(|e| e.len == 0)
-            .unwrap_or(self.next_slot);
-        self.entries[slot] = Entry {
-            offset,
-            start: start as u16,
-            len: len as u16,
-        };
-        self.next_slot = (slot + 1) % SLOTS;
-        self.next_byte = end;
+            .position(|&slot_len| slot_len == 0)
+            .unwrap_or_else(|| {
+                let victim = self.lru_slot().expect("full table has a live slot");
+                self.lens[victim] = 0;
+                victim
+            });
+        let tick = self.next_tick();
+        self.offsets[slot] = offset;
+        self.starts[slot] = start as u16;
+        self.lens[slot] = len as u16;
+        self.ticks[slot] = tick;
+        self.next_byte = end as u16;
         Some(&self.bytes[start..end])
+    }
+
+    fn next_tick(&mut self) -> u16 {
+        if self.clock == u16::MAX {
+            let mut max_tick = 0u16;
+            for i in 0..SLOTS {
+                if self.lens[i] > 0 {
+                    let scaled = (self.ticks[i] >> 1).max(1);
+                    self.ticks[i] = scaled;
+                    if scaled > max_tick {
+                        max_tick = scaled;
+                    }
+                }
+            }
+            self.clock = max_tick;
+        }
+        self.clock += 1;
+        self.clock
+    }
+
+    fn lru_slot(&self) -> Option<usize> {
+        let mut victim = None;
+        let mut oldest = u16::MAX;
+        for i in 0..SLOTS {
+            if self.lens[i] > 0 && (victim.is_none() || self.ticks[i] < oldest) {
+                oldest = self.ticks[i];
+                victim = Some(i);
+            }
+        }
+        victim
+    }
+
+    fn reclaim_for(&mut self, needed: usize) {
+        let mut live_bytes = 0usize;
+        for i in 0..SLOTS {
+            live_bytes += usize::from(self.lens[i]);
+        }
+        while live_bytes + needed > ARENA_BYTES {
+            let Some(victim) = self.lru_slot() else {
+                break;
+            };
+            live_bytes -= usize::from(self.lens[victim]);
+            self.lens[victim] = 0;
+        }
+        self.compact();
+    }
+
+    fn compact(&mut self) {
+        let mut order = [0u8; SLOTS];
+        let mut count = 0usize;
+        for i in 0..SLOTS {
+            if self.lens[i] > 0 {
+                order[count] = i as u8;
+                count += 1;
+            }
+        }
+        // Sort surviving entries by arena start offset so every `copy_within`
+        // moves toward offset 0 without overlapping any uncompacted glyph.
+        for i in 1..count {
+            let idx = order[i];
+            let key = self.starts[usize::from(idx)];
+            let mut j = i;
+            while j > 0 && self.starts[usize::from(order[j - 1])] > key {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = idx;
+        }
+        let mut write = 0usize;
+        for &raw in &order[..count] {
+            let slot = usize::from(raw);
+            let old_start = usize::from(self.starts[slot]);
+            let len = usize::from(self.lens[slot]);
+            if old_start != write {
+                self.bytes.copy_within(old_start..old_start + len, write);
+                self.starts[slot] = write as u16;
+            }
+            write += len;
+        }
+        self.next_byte = write as u16;
     }
 }

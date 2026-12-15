@@ -169,10 +169,66 @@ fn deep_sleep(rtc: &mut Rtc<'_>) -> ! {
         let timer = TimerWakeupSource::new(core::time::Duration::from_secs(2));
         esp_println::println!("bench: serial_sleep timer_wake_ms=2000 gpio=3");
         crate::crumbs::stop_watchdog();
+        #[cfg(not(feature = "device-x3"))]
+        isolate_x4_digital_gpios();
         rtc.sleep_deep(&[&gpio, &timer])
     }
     #[cfg(not(feature = "bench-serial"))]
-    hal_ext::rtc::enter_deep_sleep_button(rtc, &mut button)
+    {
+        #[cfg(not(feature = "device-x3"))]
+        isolate_x4_digital_gpios();
+        hal_ext::rtc::enter_deep_sleep_button(rtc, &mut button)
+    }
+}
+
+/// Isolate non-wake, non-flash, non-USB digital GPIOs on the X4 before
+/// entering deep sleep to eliminate input-buffer and pull-resistor leakage.
+///
+/// `esp-hal 1.1.1`'s built-in `isolate_digital_gpio()` only runs when
+/// `dg_pad_autohold_en` is set, and its `0..22` loop touches the live
+/// SPI0/1 flash pads (GPIO11, GPIO14..=17) while executing from flash.
+/// Isolating only the known safe board pads here gets the leakage savings
+/// without risking flash access, Power wake (GPIO3), boot strap (GPIO9),
+/// or USB Serial/JTAG (GPIO18/19).
+#[cfg(not(feature = "device-x3"))]
+fn isolate_x4_digital_gpios() {
+    const SIG_GPIO_OUT_IDX: u32 = 128;
+    const PIN_FUNC_GPIO: u8 = 1;
+    // EPD (DC=4, RST=5, BUSY=6, CS=21), SPI2/SD (MISO=7, SCK=8, MOSI=10,
+    // SD_CS=12), and unused UART0 RX (20). Excludes analog pins (0..=2),
+    // Power wake (3), boot strap (9), SPI flash (11, 13..=17), and USB
+    // (18..=19).
+    const SAFE_PINS: [usize; 9] = [4, 5, 6, 7, 8, 10, 12, 20, 21];
+
+    let io_mux = esp_hal::peripherals::IO_MUX::regs();
+    let gpio = esp_hal::peripherals::GPIO::regs();
+    let mut out_disable_mask = 0u32;
+    for pin in SAFE_PINS {
+        out_disable_mask |= 1u32 << pin;
+        #[allow(unsafe_code)]
+        // SAFETY: deep sleep is terminal (wake resets the digital core and
+        // IO_MUX); only known non-flash, non-USB, non-wake X4 board pads
+        // are isolated here.
+        unsafe {
+            gpio.func_out_sel_cfg(pin)
+                .write(|w| w.bits(SIG_GPIO_OUT_IDX));
+            io_mux.gpio(pin).modify(|_, w| {
+                w.fun_ie()
+                    .clear_bit()
+                    .fun_wpu()
+                    .clear_bit()
+                    .fun_wpd()
+                    .clear_bit()
+                    .mcu_sel()
+                    .bits(PIN_FUNC_GPIO)
+            });
+        }
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: write-1-to-clear output enable for the isolated pads only.
+    unsafe {
+        gpio.enable_w1tc().write(|w| w.bits(out_disable_mask));
+    }
 }
 
 /// Re-materialises the Power button (GPIO3) as a deep-sleep wake source.

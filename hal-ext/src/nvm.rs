@@ -18,16 +18,20 @@ pub struct AppStateRecord {
     pub font_family: u8,
     pub front_buttons: u8,
     pub alignment: u8,
+    pub margins: u8,
     pub source_hash: u32,
     pub source_size: u32,
+    pub custom_font_identity: u64,
 }
 
 impl AppStateRecord {
-    pub const ENCODED_LEN: usize = 36;
+    pub const ENCODED_LEN: usize = 48;
+    pub const V5_ENCODED_LEN: usize = 36;
     const V3_ENCODED_LEN: usize = 32;
     const V1_ENCODED_LEN: usize = 24;
     const MAGIC: u32 = 0x5834_4F53;
-    const VERSION: u8 = 5;
+    const VERSION: u8 = 6;
+    const V5_VERSION: u8 = 5;
     const V4_VERSION: u8 = 4;
     const V3_VERSION: u8 = 3;
     const V2_VERSION: u8 = 2;
@@ -38,6 +42,7 @@ impl AppStateRecord {
     const DEFAULT_LINE_SPACING: u8 = 1;
     const DEFAULT_FONT_WEIGHT: u8 = 0;
     const DEFAULT_FONT_FAMILY: u8 = 0;
+    const DEFAULT_MARGINS: u8 = 0;
     /// RefreshPolicy::FastOnly / FullOnWake as u8 in app-core.
     const REFRESH_FAST_ONLY: u8 = 0;
     const REFRESH_FULL_ON_WAKE: u8 = 1;
@@ -56,8 +61,10 @@ impl AppStateRecord {
             font_family: Self::DEFAULT_FONT_FAMILY,
             front_buttons: 0,
             alignment: 0,
+            margins: Self::DEFAULT_MARGINS,
             source_hash: 0,
             source_size: 0,
+            custom_font_identity: 0,
         }
     }
 
@@ -82,12 +89,18 @@ impl AppStateRecord {
         // right), so no version bump was needed. The paragraph alignment
         // took the last reserved byte, 31, the same way (zero = justified).
         // V5 keeps the V4 layout; only the refresh-policy meaning moved.
+        // V6 extends the payload to 44 bytes (checksum at 44..48): reading
+        // margins at byte 32, bytes 33..36 reserved zero, and the 8-byte
+        // custom font pack identity at bytes 36..44 so multi-font selection
+        // survives reboots and card reordering.
         out[28] = self.font_weight;
         out[29] = self.font_family;
         out[30] = self.front_buttons;
         out[31] = self.alignment;
-        let checksum = checksum(&out[..32]);
-        write_u32(&mut out, 32, checksum);
+        out[32] = self.margins;
+        write_u64(&mut out, 36, self.custom_font_identity);
+        let checksum = checksum(&out[..44]);
+        write_u32(&mut out, 44, checksum);
         out
     }
 
@@ -99,8 +112,35 @@ impl AppStateRecord {
             return None;
         }
         let record = match bytes[4] {
-            Self::VERSION | Self::V4_VERSION => {
+            Self::VERSION => {
                 if bytes.len() < Self::ENCODED_LEN {
+                    return None;
+                }
+                let expected = read_u32(bytes, 44);
+                if checksum(&bytes[..44]) != expected {
+                    return None;
+                }
+                Self {
+                    book_id: read_u32(bytes, 8),
+                    chapter: read_u16(bytes, 12),
+                    screen: read_u32(bytes, 14),
+                    shell_orientation: bytes[5],
+                    reading_orientation: bytes[6],
+                    refresh_policy: bytes[7],
+                    font_size: bytes[26],
+                    line_spacing: bytes[27],
+                    font_weight: bytes[28],
+                    font_family: bytes[29],
+                    front_buttons: bytes[30],
+                    alignment: bytes[31],
+                    margins: bytes[32],
+                    source_hash: read_u32(bytes, 18),
+                    source_size: read_u32(bytes, 22),
+                    custom_font_identity: read_u64(bytes, 36),
+                }
+            }
+            Self::V5_VERSION | Self::V4_VERSION => {
+                if bytes.len() < Self::V5_ENCODED_LEN {
                     return None;
                 }
                 let expected = read_u32(bytes, 32);
@@ -120,8 +160,10 @@ impl AppStateRecord {
                     font_family: bytes[29],
                     front_buttons: bytes[30],
                     alignment: bytes[31],
+                    margins: Self::DEFAULT_MARGINS,
                     source_hash: read_u32(bytes, 18),
                     source_size: read_u32(bytes, 22),
+                    custom_font_identity: 0,
                 }
             }
             Self::V3_VERSION | Self::V2_VERSION => {
@@ -150,8 +192,10 @@ impl AppStateRecord {
                     font_family: Self::DEFAULT_FONT_FAMILY,
                     front_buttons: 0,
                     alignment: 0,
+                    margins: Self::DEFAULT_MARGINS,
                     source_hash: read_u32(bytes, 18),
                     source_size: read_u32(bytes, 22),
+                    custom_font_identity: 0,
                 }
             }
             Self::V1_VERSION => {
@@ -172,8 +216,10 @@ impl AppStateRecord {
                     font_family: Self::DEFAULT_FONT_FAMILY,
                     front_buttons: 0,
                     alignment: 0,
+                    margins: Self::DEFAULT_MARGINS,
                     source_hash: 0,
                     source_size: 0,
+                    custom_font_identity: 0,
                 }
             }
             _ => return None,
@@ -182,7 +228,7 @@ impl AppStateRecord {
         // on wake" (the old default) behaved exactly like "fast only". Older
         // records move onto the new default, which wakes with the quick
         // clean; "full on wake" now means it and has to be chosen again.
-        if bytes[4] != Self::VERSION && record.refresh_policy == Self::REFRESH_FULL_ON_WAKE {
+        if bytes[4] < Self::V5_VERSION && record.refresh_policy == Self::REFRESH_FULL_ON_WAKE {
             return Some(Self {
                 refresh_policy: Self::REFRESH_FAST_ONLY,
                 ..record
@@ -279,6 +325,10 @@ fn write_u32(out: &mut [u8], offset: usize, value: u32) {
     out[offset + 3] = (value >> 24) as u8;
 }
 
+fn write_u64(out: &mut [u8], offset: usize, value: u64) {
+    out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     bytes[offset] as u16 | ((bytes[offset + 1] as u16) << 8)
 }
@@ -288,6 +338,19 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         | ((bytes[offset + 1] as u32) << 8)
         | ((bytes[offset + 2] as u32) << 16)
         | ((bytes[offset + 3] as u32) << 24)
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
 }
 
 #[cfg(test)]
@@ -308,9 +371,21 @@ mod tests {
             font_family: 1,
             front_buttons: 1,
             alignment: 1,
+            margins: 2,
             source_hash: 0xDEAD_BEEF,
             source_size: 123_456,
+            custom_font_identity: 0x1122_3344_5566_7788,
         }
+    }
+
+    fn v5_bytes(rec: AppStateRecord) -> [u8; AppStateRecord::V5_ENCODED_LEN] {
+        let v6 = rec.encode();
+        let mut v5 = [0u8; AppStateRecord::V5_ENCODED_LEN];
+        v5[..32].copy_from_slice(&v6[..32]);
+        v5[4] = AppStateRecord::V5_VERSION;
+        let sum = checksum(&v5[..32]);
+        write_u32(&mut v5, 32, sum);
+        v5
     }
 
     #[test]
@@ -320,27 +395,44 @@ mod tests {
     }
 
     #[test]
+    fn v5_records_decode_with_defaults_and_keep_full_on_wake() {
+        let mut current = record();
+        current.refresh_policy = AppStateRecord::REFRESH_FULL_ON_WAKE;
+        let v5 = v5_bytes(current);
+        let decoded = AppStateRecord::decode(&v5).expect("v5 decodes");
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
+        assert_eq!(decoded.custom_font_identity, 0);
+        assert_eq!(decoded.refresh_policy, AppStateRecord::REFRESH_FULL_ON_WAKE);
+        assert_eq!(decoded.alignment, 1);
+        assert_eq!(decoded.font_family, 1);
+        assert_eq!(decoded.book_id, 7);
+    }
+
+    #[test]
     fn pre_v5_full_on_wake_migrates_to_fast_only() {
         // V4 and older records carry the old default (full on wake), which
-        // behaved like fast only; they move onto the new default. A V5 record
-        // keeps the choice, and V4's other policies pass through.
+        // behaved like fast only; they move onto the new default. V5 and V6
+        // records keep the choice, and V4's other policies pass through.
         let mut current = record();
         current.refresh_policy = AppStateRecord::REFRESH_FULL_ON_WAKE;
         let encoded = current.encode();
         assert_eq!(AppStateRecord::decode(&encoded), Some(current));
 
-        let as_v4 = |mut bytes: [u8; AppStateRecord::ENCODED_LEN]| {
+        let as_v4 = |rec: AppStateRecord| {
+            let mut bytes = v5_bytes(rec);
             bytes[4] = AppStateRecord::V4_VERSION;
             let checksum = checksum(&bytes[..32]);
             write_u32(&mut bytes, 32, checksum);
             bytes
         };
-        let v4 = as_v4(encoded);
+        let v4 = as_v4(current);
         let decoded = AppStateRecord::decode(&v4).expect("v4 decodes");
         assert_eq!(decoded.refresh_policy, AppStateRecord::REFRESH_FAST_ONLY);
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
+        assert_eq!(decoded.custom_font_identity, 0);
         assert_eq!(decoded.book_id, 7);
 
-        let v4_every_ten = as_v4(record().encode());
+        let v4_every_ten = as_v4(record());
         let decoded = AppStateRecord::decode(&v4_every_ten).expect("v4 decodes");
         assert_eq!(decoded.refresh_policy, 2);
     }
@@ -350,7 +442,7 @@ mod tests {
         // A V3 record keeps its size/spacing but predates the weight byte, so
         // it must decode as the default weight. Rebuild the record as a 32-byte
         // V3 image: version 3 with the checksum over the first 28 bytes.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V3_VERSION;
         let checksum = checksum(&encoded[..28]);
         write_u32(&mut encoded, 28, checksum);
@@ -360,6 +452,8 @@ mod tests {
         assert_eq!(decoded.font_size, 2);
         assert_eq!(decoded.line_spacing, 0);
         assert_eq!(decoded.font_weight, AppStateRecord::DEFAULT_FONT_WEIGHT);
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
+        assert_eq!(decoded.custom_font_identity, 0);
         assert_eq!(decoded.book_id, 7);
     }
 
@@ -367,7 +461,7 @@ mod tests {
     fn v2_records_decode_with_default_type_settings() {
         // A V2 record zeroes the type bytes; size, spacing, and weight all
         // fall back to defaults. The checksum spans the first 28 bytes.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V2_VERSION;
         encoded[26] = 0;
         encoded[27] = 0;
@@ -379,6 +473,8 @@ mod tests {
         assert_eq!(decoded.font_size, AppStateRecord::DEFAULT_FONT_SIZE);
         assert_eq!(decoded.line_spacing, AppStateRecord::DEFAULT_LINE_SPACING);
         assert_eq!(decoded.font_weight, AppStateRecord::DEFAULT_FONT_WEIGHT);
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
+        assert_eq!(decoded.custom_font_identity, 0);
         assert_eq!(decoded.book_id, 7);
         assert_eq!(decoded.source_hash, 0xDEAD_BEEF);
     }
@@ -387,7 +483,8 @@ mod tests {
     fn pre_family_v4_records_decode_as_literata() {
         // V4 records written before the Font setting carry the reserved zero
         // at byte 29; that must decode as the default (Literata) family.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
+        encoded[4] = AppStateRecord::V4_VERSION;
         encoded[29] = 0;
         let checksum = checksum(&encoded[..32]);
         write_u32(&mut encoded, 32, checksum);
@@ -395,6 +492,7 @@ mod tests {
         let decoded = AppStateRecord::decode(&encoded).expect("pre-family v4 decodes");
         assert_eq!(decoded.font_family, AppStateRecord::DEFAULT_FONT_FAMILY);
         assert_eq!(decoded.font_weight, 1);
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
     }
 
     #[test]
@@ -402,7 +500,8 @@ mod tests {
         // V4 records written before the Front buttons setting carry the
         // reserved zero at byte 30; that must decode as the default
         // (pages right) layout.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
+        encoded[4] = AppStateRecord::V4_VERSION;
         encoded[30] = 0;
         let checksum = checksum(&encoded[..32]);
         write_u32(&mut encoded, 32, checksum);
@@ -416,7 +515,7 @@ mod tests {
     fn pre_alignment_v5_records_decode_as_justified() {
         // Records written before the Alignment setting carry the reserved
         // zero at byte 31; that must decode as the default (justified).
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         assert_eq!(encoded[31], 1);
         encoded[31] = 0;
         let checksum = checksum(&encoded[..32]);
@@ -425,6 +524,7 @@ mod tests {
         let decoded = AppStateRecord::decode(&encoded).expect("pre-alignment v5 decodes");
         assert_eq!(decoded.alignment, 0);
         assert_eq!(decoded.front_buttons, 1);
+        assert_eq!(decoded.margins, AppStateRecord::DEFAULT_MARGINS);
     }
 
     #[test]

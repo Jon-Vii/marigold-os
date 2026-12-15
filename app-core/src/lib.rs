@@ -1,10 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, TypeSettings};
+use display::font::{
+    Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins, TypeSettings,
+};
 use display::{epd::RefreshMode, Rect};
 
-pub const SETTINGS_ITEMS: u8 = 9;
+pub const SETTINGS_ITEMS: u8 = 10;
 /// The last Settings row opens the firmware picker instead of cycling a value.
 const FIRMWARE_UPDATE_ROW: u16 = SETTINGS_ITEMS as u16 - 1;
 pub const MAX_SD_CHAPTERS: usize = 128;
@@ -232,7 +234,9 @@ impl RefreshPlanner {
             || request.line_spacing != last.line_spacing
             || request.font_weight != last.font_weight
             || request.font_family != last.font_family
+            || request.custom_font_index != last.custom_font_index
             || request.alignment != last.alignment
+            || request.margins != last.margins
         {
             return RefreshMode::FastClean;
         }
@@ -322,7 +326,9 @@ pub struct RenderRequest {
     pub line_spacing: LineSpacing,
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
+    pub custom_font_index: u8,
     pub alignment: Alignment,
+    pub margins: Margins,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
     pub nav_raw: u16,
@@ -348,6 +354,7 @@ impl RenderRequest {
             weight: self.font_weight,
             family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
         }
     }
 
@@ -360,6 +367,7 @@ impl RenderRequest {
                 page: self.page,
                 orientation: self.orientation,
                 type_settings: self.type_settings(),
+                custom_font_index: self.custom_font_index,
             },
         )
     }
@@ -387,6 +395,7 @@ pub struct ReadingPageKey {
     pub page: u32,
     pub orientation: DisplayOrientation,
     pub type_settings: TypeSettings,
+    pub custom_font_index: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +424,7 @@ pub enum StorageCommand {
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         /// Paginate into the portrait page box. Rides beside the type
         /// settings because it changes wrap points the same way.
         portrait: bool,
@@ -426,6 +436,7 @@ pub enum StorageCommand {
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         portrait: bool,
     },
     /// Load the full chapter list (TOC.BIN) into the reader's section buffer
@@ -444,6 +455,7 @@ pub enum StorageCommand {
         index: u16,
         chapter: u16,
         type_settings: TypeSettings,
+        custom_font_index: u8,
         portrait: bool,
     },
     StoreProgress(PersistedAppState),
@@ -482,35 +494,47 @@ impl StorageCommand {
     /// relayout kept) are spent. `None` for commands that are not reader
     /// requests.
     pub fn retry_at_page(self, page: u32) -> Option<Self> {
-        let (request_id, book_id, index, chapter, type_settings, portrait) = match self {
-            Self::OpenBook {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-                ..
-            }
-            | Self::ExtendSection {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-                ..
-            }
-            | Self::JumpChapter {
-                request_id,
-                book_id,
-                index,
-                chapter,
-                type_settings,
-                portrait,
-            } => (request_id, book_id, index, chapter, type_settings, portrait),
-            _ => return None,
-        };
+        let (request_id, book_id, index, chapter, type_settings, custom_font_index, portrait) =
+            match self {
+                Self::OpenBook {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                    ..
+                }
+                | Self::ExtendSection {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                    ..
+                }
+                | Self::JumpChapter {
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                } => (
+                    request_id,
+                    book_id,
+                    index,
+                    chapter,
+                    type_settings,
+                    custom_font_index,
+                    portrait,
+                ),
+                _ => return None,
+            };
         Some(Self::ExtendSection {
             request_id,
             book_id,
@@ -518,6 +542,7 @@ impl StorageCommand {
             chapter,
             target_pages: page.min(u32::from(u16::MAX)) as u16,
             type_settings,
+            custom_font_index,
             portrait,
         })
     }
@@ -713,7 +738,7 @@ pub enum LibraryEvent {
         page: u32,
     },
     CustomFont {
-        available: bool,
+        count: u8,
     },
     FirmwareFiles {
         count: u16,
@@ -733,8 +758,10 @@ pub enum LibraryEvent {
         line_spacing: u8,
         font_weight: u8,
         font_family: u8,
+        custom_font_index: u8,
         front_buttons: u8,
         alignment: u8,
+        margins: u8,
     },
 }
 
@@ -844,8 +871,10 @@ pub struct PersistedAppState {
     pub line_spacing: u8,
     pub font_weight: u8,
     pub font_family: u8,
+    pub custom_font_index: u8,
     pub front_buttons: u8,
     pub alignment: u8,
+    pub margins: u8,
     pub source_hash: u32,
     pub source_size: u32,
 }
@@ -880,7 +909,9 @@ pub struct ReaderState {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
-    pub custom_font_available: bool,
+    pub margins: Margins,
+    pub custom_font_count: u8,
+    pub custom_font_index: u8,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
     pub nav_raw: u16,
@@ -924,7 +955,9 @@ impl ReaderState {
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
             alignment: Alignment::Justified,
-            custom_font_available: false,
+            margins: Margins::Narrow,
+            custom_font_count: 0,
+            custom_font_index: 0,
             last_button: None,
             aux_raw: 0,
             nav_raw: 0,
@@ -1344,10 +1377,15 @@ impl ReaderState {
                     self.chapter = current_chapter;
                 }
             }
-            LibraryEvent::CustomFont { available } => {
-                self.custom_font_available = available;
-                if !available && self.font_family == FontFamily::Custom {
-                    self.font_family = FontFamily::Literata;
+            LibraryEvent::CustomFont { count } => {
+                self.custom_font_count = count;
+                if count == 0 {
+                    self.custom_font_index = 0;
+                    if self.font_family == FontFamily::Custom {
+                        self.font_family = FontFamily::Literata;
+                    }
+                } else if self.custom_font_index >= count {
+                    self.custom_font_index = 0;
                 }
                 self.dirty = Rect::FULL;
             }
@@ -1380,8 +1418,10 @@ impl ReaderState {
                 line_spacing,
                 font_weight,
                 font_family,
+                custom_font_index,
                 front_buttons,
                 alignment,
+                margins,
             } => {
                 self.book_id = book_id;
                 self.chapter = chapter;
@@ -1425,18 +1465,29 @@ impl ReaderState {
                     self.font_weight = weight;
                 }
                 if let Some(family) = FontFamily::from_u8(font_family) {
-                    self.font_family =
-                        if family == FontFamily::Custom && !self.custom_font_available {
-                            FontFamily::Literata
+                    if family == FontFamily::Custom && self.custom_font_count > 0 {
+                        self.font_family = FontFamily::Custom;
+                        self.custom_font_index = if custom_font_index < self.custom_font_count {
+                            custom_font_index
                         } else {
-                            family
+                            0
                         };
+                    } else if family == FontFamily::Custom {
+                        self.font_family = FontFamily::Literata;
+                        self.custom_font_index = 0;
+                    } else {
+                        self.font_family = family;
+                        self.custom_font_index = 0;
+                    }
                 }
                 if let Some(front) = front_buttons_from_u8(front_buttons) {
                     self.front_buttons = front;
                 }
                 if let Some(alignment) = Alignment::from_u8(alignment) {
                     self.alignment = alignment;
+                }
+                if let Some(margins) = Margins::from_u8(margins) {
+                    self.margins = margins;
                 }
                 self.dirty = Rect::FULL;
             }
@@ -1507,7 +1558,9 @@ impl ReaderState {
             line_spacing: self.line_spacing,
             font_weight: self.font_weight,
             font_family: self.font_family,
+            custom_font_index: self.custom_font_index,
             alignment: self.alignment,
+            margins: self.margins,
             last_button: self.last_button,
             aux_raw: self.aux_raw,
             nav_raw: self.nav_raw,
@@ -1578,8 +1631,10 @@ impl ReaderState {
             line_spacing: self.line_spacing as u8,
             font_weight: self.font_weight as u8,
             font_family: self.font_family as u8,
+            custom_font_index: self.custom_font_index,
             front_buttons: self.front_buttons as u8,
             alignment: self.alignment as u8,
+            margins: self.margins as u8,
             source_hash: 0,
             source_size: 0,
         }
@@ -1592,6 +1647,7 @@ impl ReaderState {
             weight: self.font_weight,
             family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
         }
     }
 
@@ -1767,7 +1823,13 @@ fn orient_button(orientation: DisplayOrientation, button: Option<Button>) -> Opt
 fn apply_setting(mut state: ReaderState) -> ReaderState {
     match state.selection {
         0 => {
-            state.font_family = next_font_family(state.font_family, state.custom_font_available);
+            let (family, index) = next_typeface(
+                state.font_family,
+                state.custom_font_index,
+                state.custom_font_count,
+            );
+            state.font_family = family;
+            state.custom_font_index = index;
         }
         1 => {
             state.font_size = match state.font_size {
@@ -1796,13 +1858,20 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
             };
         }
         5 => {
+            state.margins = match state.margins {
+                Margins::Narrow => Margins::Book,
+                Margins::Book => Margins::Wide,
+                Margins::Wide => Margins::Narrow,
+            };
+        }
+        6 => {
             state.refresh_policy = match state.refresh_policy {
                 RefreshPolicy::FastOnly => RefreshPolicy::FullOnWake,
                 RefreshPolicy::FullOnWake => RefreshPolicy::FullEveryTen,
                 RefreshPolicy::FullEveryTen => RefreshPolicy::FastOnly,
             };
         }
-        6 => {
+        7 => {
             // Three holds are offered: the two landscapes and the one
             // portrait (front buttons below the screen). The buttons-above
             // portrait variant stays in the enum for the persistence format
@@ -1815,7 +1884,7 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
                 _ => DisplayOrientation::LandscapeButtonsBottom,
             };
         }
-        7 => {
+        8 => {
             state.front_buttons = match state.front_buttons {
                 FrontButtons::PagesRight => FrontButtons::PagesLeft,
                 FrontButtons::PagesLeft => FrontButtons::PagesRight,
@@ -1826,13 +1895,69 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
     state
 }
 
-fn next_font_family(family: FontFamily, custom_available: bool) -> FontFamily {
-    match (family, custom_available) {
-        (FontFamily::Literata, _) => FontFamily::Merriweather,
-        (FontFamily::Merriweather, true) => FontFamily::Custom,
-        (FontFamily::Merriweather, false) => FontFamily::Literata,
-        (FontFamily::Custom, _) => FontFamily::Literata,
+fn next_typeface(family: FontFamily, custom_index: u8, custom_count: u8) -> (FontFamily, u8) {
+    match family {
+        FontFamily::Literata => (FontFamily::Merriweather, 0),
+        FontFamily::Merriweather => {
+            if custom_count > 0 {
+                (FontFamily::Custom, 0)
+            } else {
+                (FontFamily::Literata, 0)
+            }
+        }
+        FontFamily::Custom => {
+            let next = custom_index.saturating_add(1);
+            if next < custom_count {
+                (FontFamily::Custom, next)
+            } else {
+                (FontFamily::Literata, 0)
+            }
+        }
     }
+}
+
+/// 1S Li-Po open-circuit voltage (mV) to state-of-charge (%) breakpoints for
+/// low-drain e-reader discharge. Monotonic in both voltage and percentage:
+/// flat plateau across 3.70–3.95 V and steeper knees above 4.05 V and below
+/// 3.60 V.
+const LIPO_OCV_POINTS: [(u16, u8); 14] = [
+    (3300, 0),
+    (3450, 3),
+    (3550, 7),
+    (3620, 12),
+    (3680, 20),
+    (3720, 30),
+    (3760, 40),
+    (3800, 50),
+    (3840, 60),
+    (3900, 70),
+    (3970, 80),
+    (4060, 90),
+    (4130, 96),
+    (4200, 100),
+];
+
+/// Estimate 1S Li-Po battery state of charge (`0..=100%`) from pack voltage in
+/// millivolts via piecewise-linear interpolation over [`LIPO_OCV_POINTS`].
+pub fn lipo_battery_percent(battery_mv: u16) -> u8 {
+    if battery_mv <= LIPO_OCV_POINTS[0].0 {
+        return 0;
+    }
+    let last = LIPO_OCV_POINTS[LIPO_OCV_POINTS.len() - 1];
+    if battery_mv >= last.0 {
+        return last.1;
+    }
+    for pair in LIPO_OCV_POINTS.windows(2) {
+        let (v0, p0) = pair[0];
+        let (v1, p1) = pair[1];
+        if battery_mv <= v1 {
+            let span_mv = u32::from(v1 - v0);
+            let offset_mv = u32::from(battery_mv - v0);
+            let span_pct = u32::from(p1 - p0);
+            return p0 + ((offset_mv * span_pct + span_mv / 2) / span_mv) as u8;
+        }
+    }
+    100
 }
 
 #[cfg(test)]
@@ -2606,8 +2731,10 @@ mod tests {
                 line_spacing: LineSpacing::Normal as u8,
                 font_weight: FontWeight::Normal as u8,
                 font_family: FontFamily::Literata as u8,
+                custom_font_index: 0,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.book_id, ReaderSource::sd(2).book_id());
@@ -2638,8 +2765,10 @@ mod tests {
             line_spacing: LineSpacing::Normal as u8,
             font_weight: FontWeight::Normal as u8,
             font_family: FontFamily::Literata as u8,
+            custom_font_index: 0,
             front_buttons: FrontButtons::PagesRight as u8,
             alignment: 0,
+            margins: 0,
         };
         let woken = ReaderState::boot_into_reading().apply_library_event(CTX, restored);
         assert_eq!(woken.view, AppView::Reading);
@@ -2669,8 +2798,10 @@ mod tests {
                 line_spacing: 0,
                 font_weight: 0,
                 font_family: 0,
+                custom_font_index: 0,
                 front_buttons: 0,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(builtin.view, AppView::Home);
@@ -2693,8 +2824,10 @@ mod tests {
                 line_spacing: LineSpacing::Normal as u8,
                 font_weight: FontWeight::Normal as u8,
                 font_family: FontFamily::Literata as u8,
+                custom_font_index: 0,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.selection, home_selection);
@@ -2717,7 +2850,7 @@ mod tests {
     #[test]
     fn settings_change_key_cycles_refresh_policy() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 5;
+        state.selection = 6;
         let state = press(state, Button::Confirm);
         assert_eq!(state.refresh_policy, RefreshPolicy::FullOnWake);
         let state = press(state, Button::Confirm);
@@ -2764,10 +2897,21 @@ mod tests {
 
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 5);
+        assert_eq!(state.margins, Margins::Narrow);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Book);
+        assert_eq!(state.type_settings().margins, Margins::Book);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Wide);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Narrow);
+
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 6);
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 7);
+        let state = press(state, Button::Next);
+        assert_eq!(state.selection, 8);
         let state = press(state, Button::Next);
         assert_eq!(state.selection, FIRMWARE_UPDATE_ROW);
         let state = press(state, Button::Next);
@@ -2777,7 +2921,7 @@ mod tests {
     #[test]
     fn settings_change_key_toggles_front_buttons() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 7;
+        state.selection = 8;
 
         let state = press(state, Button::Confirm);
         assert_eq!(state.front_buttons, FrontButtons::PagesLeft);
@@ -2839,7 +2983,7 @@ mod tests {
     #[test]
     fn settings_change_key_cycles_the_three_offered_orientations() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 6;
+        state.selection = 7;
 
         let state = press(state, Button::Confirm);
         assert_eq!(state.orientation, DisplayOrientation::LandscapeButtonsTop);
@@ -2904,45 +3048,89 @@ mod tests {
     #[test]
     fn settings_typeface_cycles_custom_only_when_available() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: true });
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1 });
         assert_eq!(state.selection, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Merriweather);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Literata);
     }
 
     #[test]
+    fn settings_typeface_cycles_through_multiple_custom_fonts() {
+        let mut state = press(ReaderState::boot(), Button::Next);
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3 });
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Merriweather, 0)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 0)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 1)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Custom, 2)
+        );
+        let state = press(state, Button::Confirm);
+        assert_eq!(
+            (state.font_family, state.custom_font_index),
+            (FontFamily::Literata, 0)
+        );
+    }
+
+    #[test]
     fn removing_custom_font_falls_back_to_literata() {
         let mut state = ReaderState::boot();
-        state.custom_font_available = true;
+        state.custom_font_count = 2;
         state.font_family = FontFamily::Custom;
-        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: false });
+        state.custom_font_index = 1;
+        // Shrinking the list below the selected index resets to 0.
+        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1 });
+        assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 0);
+        assert_eq!(state.custom_font_count, 1);
+
+        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0 });
         assert_eq!(state.font_family, FontFamily::Literata);
-        assert!(!state.custom_font_available);
+        assert_eq!(state.custom_font_index, 0);
+        assert_eq!(state.custom_font_count, 0);
     }
 
     #[test]
     fn library_restore_updates_progress_and_preferences() {
-        let state = ReaderState::boot().apply_library_event(
-            CTX,
-            LibraryEvent::Restored {
-                book_id: 2,
-                chapter: 4,
-                page: 12,
-                page_count: 0,
-                reading_orientation: DisplayOrientation::PortraitButtonsRight as u8,
-                refresh_policy: RefreshPolicy::FastOnly as u8,
-                font_size: FontSize::Large as u8,
-                line_spacing: LineSpacing::Compact as u8,
-                font_weight: FontWeight::Normal as u8,
-                font_family: FontFamily::Literata as u8,
-                front_buttons: FrontButtons::PagesRight as u8,
-                alignment: Alignment::Left as u8,
-            },
-        );
+        let state = ReaderState::boot()
+            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3 })
+            .apply_library_event(
+                CTX,
+                LibraryEvent::Restored {
+                    book_id: 2,
+                    chapter: 4,
+                    page: 12,
+                    page_count: 0,
+                    reading_orientation: DisplayOrientation::PortraitButtonsRight as u8,
+                    refresh_policy: RefreshPolicy::FastOnly as u8,
+                    font_size: FontSize::Large as u8,
+                    line_spacing: LineSpacing::Compact as u8,
+                    font_weight: FontWeight::Normal as u8,
+                    font_family: FontFamily::Custom as u8,
+                    custom_font_index: 2,
+                    front_buttons: FrontButtons::PagesRight as u8,
+                    alignment: Alignment::Left as u8,
+                    margins: Margins::Wide as u8,
+                },
+            );
         assert_eq!(state.book_id, 2);
         assert_eq!(state.chapter, 4);
         assert_eq!(state.page, 12);
@@ -2950,7 +3138,12 @@ mod tests {
         assert_eq!(state.refresh_policy, RefreshPolicy::FastOnly);
         assert_eq!(state.font_size, FontSize::Large);
         assert_eq!(state.line_spacing, LineSpacing::Compact);
+        assert_eq!(state.font_family, FontFamily::Custom);
+        assert_eq!(state.custom_font_index, 2);
         assert_eq!(state.alignment, Alignment::Left);
+        assert_eq!(state.margins, Margins::Wide);
+        assert_eq!(state.persisted().margins, Margins::Wide as u8);
+        assert_eq!(state.persisted().custom_font_index, 2);
     }
 
     #[test]
@@ -2962,6 +3155,16 @@ mod tests {
         planner.record_render(request, RefreshMode::Full);
 
         state.font_size = FontSize::Large;
+        assert_eq!(
+            planner.mode_for(state.render_request(RenderKind::Page)),
+            RefreshMode::FastClean
+        );
+        planner.record_render(
+            state.render_request(RenderKind::Page),
+            RefreshMode::FastClean,
+        );
+
+        state.margins = Margins::Book;
         assert_eq!(
             planner.mode_for(state.render_request(RenderKind::Page)),
             RefreshMode::FastClean
@@ -3212,8 +3415,10 @@ mod tests {
             line_spacing: 0,
             font_weight: 0,
             font_family: 0,
+            custom_font_index: 0,
             front_buttons: 0,
             alignment: 0,
+            margins: 0,
             source_hash: 0,
             source_size: 0,
         };
@@ -3228,6 +3433,7 @@ mod tests {
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::ExtendSection {
@@ -3237,6 +3443,7 @@ mod tests {
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::LoadChapters {
@@ -3250,6 +3457,7 @@ mod tests {
                 index: 0,
                 chapter: 0,
                 type_settings: TypeSettings::DEFAULT,
+                custom_font_index: 0,
                 portrait: false,
             },
             StorageCommand::StoreProgress(persisted),
@@ -3306,6 +3514,7 @@ mod tests {
             chapter: 4,
             target_pages: 97,
             type_settings: settings,
+            custom_font_index: 2,
             portrait: true,
         };
         for request in [
@@ -3316,6 +3525,7 @@ mod tests {
                 chapter: 4,
                 target_pages: 0,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
             StorageCommand::ExtendSection {
@@ -3325,6 +3535,7 @@ mod tests {
                 chapter: 4,
                 target_pages: 120,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
             StorageCommand::JumpChapter {
@@ -3333,6 +3544,7 @@ mod tests {
                 index: 2,
                 chapter: 4,
                 type_settings: settings,
+                custom_font_index: 2,
                 portrait: true,
             },
         ] {
@@ -3508,6 +3720,27 @@ mod tests {
         other_book.book_id += 1;
         for changed in [other_page, flipped, heavier, other_book] {
             assert_ne!(changed.reading_page_key(), Some(key));
+        }
+    }
+
+    #[test]
+    fn lipo_ocv_curve_is_clamped_monotonic_and_interpolated() {
+        assert_eq!(lipo_battery_percent(0), 0);
+        assert_eq!(lipo_battery_percent(3300), 0);
+        assert_eq!(lipo_battery_percent(3680), 20);
+        assert_eq!(lipo_battery_percent(3800), 50);
+        assert_eq!(lipo_battery_percent(4060), 90);
+        assert_eq!(lipo_battery_percent(4200), 100);
+        assert_eq!(lipo_battery_percent(4350), 100);
+        // Midpoint between (3720, 30) and (3760, 40) -> 35%.
+        assert_eq!(lipo_battery_percent(3740), 35);
+        // Non-decreasing across the full millivolt sweep.
+        let mut prev = 0;
+        for mv in 3200..=4300 {
+            let pct = lipo_battery_percent(mv);
+            assert!(pct >= prev, "non-monotonic at {mv} mV: {pct} < {prev}");
+            assert!(pct <= 100);
+            prev = pct;
         }
     }
 }

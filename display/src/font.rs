@@ -111,7 +111,7 @@ pub const KERNING_CODEPOINTS: [u16; 102] = {
 pub const KERN_ROWS: usize = KERNING_CODEPOINTS.len() + 1;
 
 #[inline]
-fn kerning_index(codepoint: u16) -> Option<usize> {
+pub fn kerning_index(codepoint: u16) -> Option<usize> {
     Some(match codepoint {
         0x20..=0x7E => (codepoint - 0x20) as usize,
         0x2013 => 95,
@@ -182,6 +182,22 @@ impl BitmapFont {
             self.present_rank[slot / 32] as usize + (word & (bit - 1)).count_ones() as usize
         };
         glyphs.get(index)
+    }
+
+    /// Whether the face has its own glyph for `codepoint` (covered by a range
+    /// and not mapped to the missing-glyph box).
+    #[inline]
+    pub fn has_glyph(&self, codepoint: u16) -> bool {
+        let Some(slot) = self.slot(codepoint) else {
+            return false;
+        };
+        if self.present.is_empty() {
+            return slot < self.glyphs.len();
+        }
+        let Some(&word) = self.present.get(slot / 32) else {
+            return false;
+        };
+        word & (1u32 << (slot % 32)) != 0
     }
 
     /// The glyph the face draws for `codepoint`, if it covers it.
@@ -410,6 +426,28 @@ impl Alignment {
     }
 }
 
+/// Reading-page horizontal margins behind the Margins setting.
+/// `Narrow` keeps the historical 8 px bezel inset; `Book` and `Wide`
+/// add generous editorial margins on both sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Margins {
+    #[default]
+    Narrow,
+    Book,
+    Wide,
+}
+
+impl Margins {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Narrow),
+            1 => Some(Self::Book),
+            2 => Some(Self::Wide),
+            _ => None,
+        }
+    }
+}
+
 /// The reader type settings that change page layout. Carried from the app
 /// reducer through storage commands into the cache build, so pagination,
 /// cached sections, and drawing always agree on one set.
@@ -420,6 +458,7 @@ pub struct TypeSettings {
     pub weight: FontWeight,
     pub family: FontFamily,
     pub alignment: Alignment,
+    pub margins: Margins,
 }
 
 impl TypeSettings {
@@ -429,6 +468,7 @@ impl TypeSettings {
         weight: FontWeight::Normal,
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
+        margins: Margins::Narrow,
     };
 }
 
@@ -612,6 +652,39 @@ pub fn literata_display() -> &'static BitmapFont {
     &crate::literata_extra_generated::LITERATA_DISPLAY_REGULAR
 }
 
+/// Maps Unicode superscript digits (`⁰¹²³⁴⁵⁶⁷⁸⁹`) to their ASCII digit
+/// codepoints, so faces lacking the Superscripts block (`U+2070..=U+2079`)
+/// fall back cleanly to raised small digits instead of `?`.
+pub const fn superscript_fallback_digit(codepoint: u16) -> Option<u16> {
+    match codepoint {
+        0x2070 => Some(b'0' as u16),
+        0x00B9 => Some(b'1' as u16),
+        0x00B2 => Some(b'2' as u16),
+        0x00B3 => Some(b'3' as u16),
+        0x2074 => Some(b'4' as u16),
+        0x2075 => Some(b'5' as u16),
+        0x2076 => Some(b'6' as u16),
+        0x2077 => Some(b'7' as u16),
+        0x2078 => Some(b'8' as u16),
+        0x2079 => Some(b'9' as u16),
+        _ => None,
+    }
+}
+
+/// Fallback face, ASCII digit codepoint, and baseline lift (negative pixels)
+/// for a Unicode superscript digit not covered by `font`.
+pub fn superscript_fallback(
+    font: &BitmapFont,
+    codepoint: u16,
+) -> Option<(&'static BitmapFont, u16, i16)> {
+    if font.has_glyph(codepoint) {
+        return None;
+    }
+    let digit = superscript_fallback_digit(codepoint)?;
+    let lift = -(i16::from(font.baseline) / 3);
+    Some((literata_small(FontStyle::Regular), digit, lift))
+}
+
 pub fn draw_text(
     fb: &mut Framebuffer,
     font: &BitmapFont,
@@ -627,6 +700,15 @@ pub fn draw_text(
         // Characters past the BMP have no glyphs; draw the same `?` that
         // `measure_text` counts, so centred and right-aligned text lines up.
         let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+        if let Some((sup_font, digit, lift)) = superscript_fallback(font, codepoint) {
+            if let Some(entry) = sup_font.entry(digit) {
+                let x = fixed_round(cursor_fp);
+                draw_glyph(fb, sup_font, entry, x, baseline_y + lift, white);
+                cursor_fp += entry.metric.advance_fp as i32;
+                previous = None;
+                continue;
+            }
+        }
         let (drawn, entry) = match font.entry(codepoint) {
             Some(entry) => (codepoint, Some(entry)),
             None => (b'?' as u16, fallback),
@@ -657,6 +739,13 @@ pub fn measure_text(font: &BitmapFont, text: &str) -> u16 {
         } else {
             ch as u16
         };
+        if let Some((sup_font, digit, _)) = superscript_fallback(font, codepoint) {
+            if let Some(metric) = sup_font.metric(digit) {
+                advance_fp += metric.advance_fp as i32;
+                previous = None;
+                continue;
+            }
+        }
         let (advance, measured) = if let Some(metric) = font.metric(codepoint) {
             (metric.advance_fp, codepoint)
         } else if let Some(metric) = fallback {
@@ -894,5 +983,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn superscript_digits_measure_and_draw_with_ink_and_matching_advance() {
+        let font = literata(FontStyle::Regular);
+        assert!(font.has_glyph(0x00B9)); // ¹ native in Latin-1
+        assert!(!font.has_glyph(0x2074)); // ⁴ uses raised small-digit fallback
+        let mut fb = Framebuffer::new();
+        for ch in ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'] {
+            fb.clear(true);
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let end = draw_text(&mut fb, font, s, 20, 60, false) as i32 - 20;
+            let measured = measure_text(font, s) as i32;
+            assert!(
+                (0..=1).contains(&(measured - end)),
+                "superscript {ch}: measured {measured} vs drawn {end}"
+            );
+            assert!(
+                fb.bytes().iter().any(|&b| b != 0xFF),
+                "superscript {ch} should paint ink"
+            );
+        }
+    }
+
+    #[test]
+    fn margins_from_u8_round_trips() {
+        assert_eq!(
+            Margins::from_u8(Margins::Narrow as u8),
+            Some(Margins::Narrow)
+        );
+        assert_eq!(Margins::from_u8(Margins::Book as u8), Some(Margins::Book));
+        assert_eq!(Margins::from_u8(Margins::Wide as u8), Some(Margins::Wide));
+        assert_eq!(Margins::from_u8(3), None);
     }
 }

@@ -2,22 +2,23 @@
 mod book_generation;
 use crate::reader_layout;
 use crate::reader_store::{
-    page_fraction, PageAnchor, ReaderStore, SectionTable, EMPTY_TOC_RECORD, MAX_BOOK_SECTIONS,
+    page_fraction, CustomFontEntry, PageAnchor, ReaderStore, SectionTable, EMPTY_TOC_RECORD,
+    MAX_BOOK_SECTIONS, MAX_CUSTOM_FONTS, MAX_CUSTOM_FONT_FACES, MAX_CUSTOM_FONT_OPEN_NAME,
     MAX_OVERVIEW_CHAPTERS, MAX_SD_TOC_ITEMS, MAX_SD_TOC_TEXT_BYTES, MAX_SEED_SECTIONS,
     PROVISIONAL_PAGE_BASE, PROVISIONAL_PAGE_FLOOR, SEED_SECTION_BASE,
 };
+use core::fmt::Write as _;
 use display::font::FontStyle;
-use embedded_sdmmc::{Directory, File, Mode, TimeSource};
+use embedded_sdmmc::{Directory, File, LfnBuffer, Mode, TimeSource};
 use heapless::String;
 use proto::cache::{
     book_v2_predates_images, book_v2_title_offset, decode_block, decode_book_v2_header,
-    decode_book_v2_section, decode_cover_header, decode_page, decode_section_v2_header, decode_toc,
-    decode_toc_chapter, decode_toc_file_header, encode_block, encode_book_v2_header,
-    encode_book_v2_section, encode_page, encode_section_v2_header, encode_toc,
-    encode_toc_file_header, section_file_name, BookV2Header, BookV2SectionRecord, SectionV2Header,
-    TocFileHeader, BLOCK_RECORD_BYTES, BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES,
-    CACHE_BOOK_FILE, CACHE_COVER_FILE, CACHE_ROOT_DIR, CACHE_SECTIONS_DIR,
-    CACHE_SECTION_FILE_BYTES, CACHE_STATE_FILE, CACHE_TOC_FILE, CACHE_V2_DIR, COVER_HEADER_BYTES,
+    decode_book_v2_section, decode_page, decode_section_v2_header, decode_toc, decode_toc_chapter,
+    decode_toc_file_header, encode_block, encode_book_v2_header, encode_book_v2_section,
+    encode_page, encode_section_v2_header, encode_toc, encode_toc_file_header, section_file_name,
+    BookV2Header, BookV2SectionRecord, SectionV2Header, TocFileHeader, BLOCK_RECORD_BYTES,
+    BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES, CACHE_BOOK_FILE, CACHE_ROOT_DIR,
+    CACHE_SECTIONS_DIR, CACHE_SECTION_FILE_BYTES, CACHE_STATE_FILE, CACHE_TOC_FILE, CACHE_V2_DIR,
     PAGE_RECORD_BYTES, SECTION_V2_HEADER_BYTES, TOC_CHAPTER_RECORD_BYTES, TOC_FILE_HEADER_BYTES,
     TOC_RECORD_BYTES,
 };
@@ -36,7 +37,7 @@ fn durable_checksum(bytes: &[u8]) -> u32 {
     })
 }
 
-fn read_generation_file<
+fn read_generation_file_range<
     D,
     T,
     const MAX_DIRS: usize,
@@ -46,18 +47,21 @@ fn read_generation_file<
     directory: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     name: &str,
     magic: [u8; 4],
+    min_payload: usize,
     payload: &mut [u8],
-) -> Option<u32>
+) -> Option<(u32, usize)>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let total = payload.len().checked_add(DURABLE_OVERHEAD)?;
-    if total > DURABLE_MAX_BYTES {
+    let min_total = min_payload.checked_add(DURABLE_OVERHEAD)?;
+    let max_total = payload.len().checked_add(DURABLE_OVERHEAD)?;
+    if max_total > DURABLE_MAX_BYTES {
         return None;
     }
     let file = directory.open_file_in_dir(name, Mode::ReadOnly).ok()?;
-    if file.length() as usize != total {
+    let total = file.length() as usize;
+    if total < min_total || total > max_total {
         return None;
     }
     let mut bytes = [0u8; DURABLE_MAX_BYTES];
@@ -69,13 +73,76 @@ where
     if durable_checksum(&bytes[..total - 4]) != stored {
         return None;
     }
-    payload.copy_from_slice(&bytes[9..total - 4]);
-    Some(u32::from_le_bytes(bytes[5..9].try_into().ok()?))
+    let actual_len = total - DURABLE_OVERHEAD;
+    payload[..actual_len].copy_from_slice(&bytes[9..total - 4]);
+    Some((u32::from_le_bytes(bytes[5..9].try_into().ok()?), actual_len))
+}
+
+fn read_generation_file<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    directory: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    name: &str,
+    magic: [u8; 4],
+    payload: &mut [u8],
+) -> Option<(u32, usize)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let len = payload.len();
+    read_generation_file_range(directory, name, magic, len, payload)
 }
 
 fn generation_is_newer(candidate: u32, current: u32) -> bool {
     let distance = candidate.wrapping_sub(current);
     distance != 0 && distance < 0x8000_0000
+}
+
+fn read_two_generation_range<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    directory: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    names: [&str; 2],
+    magic: [u8; 4],
+    min_payload: usize,
+    payload: &mut [u8],
+) -> Option<usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut other = [0u8; DURABLE_MAX_BYTES];
+    let max_len = payload.len();
+    let a = read_generation_file_range(directory, names[0], magic, min_payload, payload);
+    let b = read_generation_file_range(
+        directory,
+        names[1],
+        magic,
+        min_payload,
+        &mut other[..max_len],
+    );
+    match (a, b) {
+        (None, None) => None,
+        (Some((_, len)), None) => Some(len),
+        (None, Some((_, len))) => {
+            payload[..len].copy_from_slice(&other[..len]);
+            Some(len)
+        }
+        (Some((a_gen, _)), Some((b_gen, len))) if generation_is_newer(b_gen, a_gen) => {
+            payload[..len].copy_from_slice(&other[..len]);
+            Some(len)
+        }
+        (Some((_, len)), Some(_)) => Some(len),
+    }
 }
 
 fn read_two_generation<
@@ -89,27 +156,13 @@ fn read_two_generation<
     names: [&str; 2],
     magic: [u8; 4],
     payload: &mut [u8],
-) -> bool
+) -> Option<usize>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let mut other = [0u8; DURABLE_MAX_BYTES];
-    let a = read_generation_file(directory, names[0], magic, payload);
-    let b = read_generation_file(directory, names[1], magic, &mut other[..payload.len()]);
-    match (a, b) {
-        (None, None) => false,
-        (Some(_), None) => true,
-        (None, Some(_)) => {
-            payload.copy_from_slice(&other[..payload.len()]);
-            true
-        }
-        (Some(a), Some(b)) if generation_is_newer(b, a) => {
-            payload.copy_from_slice(&other[..payload.len()]);
-            true
-        }
-        (Some(_), Some(_)) => true,
-    }
+    let len = payload.len();
+    read_two_generation_range(directory, names, magic, len, payload)
 }
 
 fn write_two_generation<
@@ -133,8 +186,11 @@ where
         return Err(());
     }
     let mut scratch = [0u8; DURABLE_MAX_BYTES];
-    let a = read_generation_file(directory, names[0], magic, &mut scratch[..payload.len()]);
-    let b = read_generation_file(directory, names[1], magic, &mut scratch[..payload.len()]);
+    let max_existing = DURABLE_MAX_BYTES - DURABLE_OVERHEAD;
+    let a = read_generation_file_range(directory, names[0], magic, 1, &mut scratch[..max_existing])
+        .map(|(gen_num, _)| gen_num);
+    let b = read_generation_file_range(directory, names[1], magic, 1, &mut scratch[..max_existing])
+        .map(|(gen_num, _)| gen_num);
     let (target, generation) = match (a, b) {
         (Some(a), Some(b)) if generation_is_newer(b, a) => (0, b.wrapping_add(1)),
         (Some(a), Some(_)) => (1, a.wrapping_add(1)),
@@ -162,13 +218,14 @@ where
         magic,
         &mut verify[..payload.len()],
     );
-    if verified == Some(generation) && &verify[..payload.len()] == payload {
+    if verified == Some((generation, payload.len())) && &verify[..payload.len()] == payload {
         Ok(())
     } else {
         Err(())
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CustomFontManifest {
     pub(crate) name: heapless::String<{ crate::reader_store::MAX_CUSTOM_FONT_NAME }>,
@@ -196,13 +253,6 @@ pub(crate) enum BookIndexLoadResult {
     BeforeImages {
         spacing_changed: bool,
     },
-    Miss,
-    Invalid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CoverLoadResult {
-    Hit,
     Miss,
     Invalid,
 }
@@ -333,13 +383,13 @@ where
     let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
     let book = cache.open_dir(key).ok()?;
     let mut bytes = [0u8; POSITION_BYTES];
-    if read_two_generation(
+    if let Some(len) = read_two_generation(
         &book,
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &mut bytes,
     ) {
-        return decode_position(&bytes);
+        return decode_position(&bytes[..len]);
     }
     let file = book.open_file_in_dir(POSITION_FILE, Mode::ReadOnly).ok()?;
     let len = file.read(&mut bytes).ok()?;
@@ -389,18 +439,209 @@ where
 {
     let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let mut bytes = [0u8; hal_ext::nvm::AppStateRecord::ENCODED_LEN];
-    if read_two_generation(&xteink, STATE_GENERATIONS, STATE_DURABLE_MAGIC, &mut bytes) {
-        return hal_ext::nvm::AppStateRecord::decode(&bytes);
+    if let Some(len) = read_two_generation_range(
+        &xteink,
+        STATE_GENERATIONS,
+        STATE_DURABLE_MAGIC,
+        hal_ext::nvm::AppStateRecord::V5_ENCODED_LEN,
+        &mut bytes,
+    ) {
+        return hal_ext::nvm::AppStateRecord::decode(&bytes[..len]);
     }
     let file = xteink
         .open_file_in_dir(CACHE_STATE_FILE, Mode::ReadOnly)
         .ok()?;
-    // One read suffices for a 32-byte record; shorter V1/V2 files decode
+    // One read suffices for a 44-byte record; shorter V1..V5 files decode
     // from their actual length.
     let len = file.read(&mut bytes).ok()?;
     hal_ext::nvm::AppStateRecord::decode(&bytes[..len])
 }
 
+/// Scan `/XTEINK/FONTS/*.FNT` for valid font packs (up to `MAX_CUSTOM_FONTS`),
+/// returning them sorted deterministically by case-insensitive display name.
+pub(crate) fn scan_custom_fonts<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> ([CustomFontEntry; MAX_CUSTOM_FONTS], usize)
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    const MAX_CANDIDATES: usize = 24;
+    let mut entries = [const { CustomFontEntry::new() }; MAX_CUSTOM_FONTS];
+    let Ok(xteink) = root.open_dir(CACHE_ROOT_DIR) else {
+        return (entries, 0);
+    };
+    let Ok(fonts) = xteink.open_dir(FONT_PACK_DIR) else {
+        return (entries, 0);
+    };
+    let mut candidates = [const { String::<MAX_CUSTOM_FONT_OPEN_NAME>::new() }; MAX_CANDIDATES];
+    let mut candidate_count = 0usize;
+    let mut lfn_storage = [0u8; 192];
+    let mut lfn_buffer = LfnBuffer::new(&mut lfn_storage);
+    let _ = fonts.iterate_dir_lfn(&mut lfn_buffer, |entry, long_name| {
+        if candidate_count >= MAX_CANDIDATES
+            || entry.attributes.is_directory()
+            || entry.attributes.is_volume()
+        {
+            return;
+        }
+        let mut open_name = String::<MAX_CUSTOM_FONT_OPEN_NAME>::new();
+        if write!(open_name, "{}", entry.name).is_err() || open_name.is_empty() {
+            return;
+        }
+        let display_name = long_name.unwrap_or(open_name.as_str());
+        if display_name.starts_with('.') || !is_fnt_name(display_name) {
+            return;
+        }
+        candidates[candidate_count] = open_name;
+        candidate_count += 1;
+    });
+    // Sort candidate 8.3 names deterministically before probing so the
+    // `MAX_CUSTOM_FONTS` cap doesn't depend on FAT slot order.
+    for i in 1..candidate_count {
+        let mut j = i;
+        while j > 0
+            && cmp_ascii_ignore_case(candidates[j - 1].as_str(), candidates[j].as_str())
+                == core::cmp::Ordering::Greater
+        {
+            candidates.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut count = 0usize;
+    for open_name in &candidates[..candidate_count] {
+        if count >= MAX_CUSTOM_FONTS {
+            break;
+        }
+        let Some((name, identity)) = probe_custom_font_header(&fonts, open_name.as_str()) else {
+            continue;
+        };
+        if entries[..count]
+            .iter()
+            .any(|existing| existing.identity == identity)
+        {
+            continue;
+        }
+        entries[count] = CustomFontEntry {
+            name,
+            open_name: open_name.clone(),
+            identity,
+        };
+        count += 1;
+    }
+    // Sort discovered packs deterministically by display name, then open_name,
+    // then identity.
+    for i in 1..count {
+        let mut j = i;
+        while j > 0
+            && custom_font_order(&entries[j - 1], &entries[j]) == core::cmp::Ordering::Greater
+        {
+            entries.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    (entries, count)
+}
+
+fn is_fnt_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.eq_ignore_ascii_case("fnt"))
+        .unwrap_or(false)
+}
+
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> core::cmp::Ordering {
+    for (ca, cb) in a.bytes().zip(b.bytes()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != core::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn custom_font_order(a: &CustomFontEntry, b: &CustomFontEntry) -> core::cmp::Ordering {
+    cmp_ascii_ignore_case(a.name.as_str(), b.name.as_str())
+        .then_with(|| cmp_ascii_ignore_case(a.open_name.as_str(), b.open_name.as_str()))
+        .then_with(|| a.identity.cmp(&b.identity))
+}
+
+fn probe_custom_font_header<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    fonts: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+) -> Option<(String<{ crate::reader_store::MAX_CUSTOM_FONT_NAME }>, u64)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = fonts.open_file_in_dir(open_name, Mode::ReadOnly).ok()?;
+    let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
+    read_exact_file(&file, &mut header_bytes).ok()?;
+    let header = FontPackHeader::decode(&header_bytes).ok()?;
+    if file.length() != header.total_len || header.face_count == 0 || header.name_len == 0 {
+        return None;
+    }
+    file.seek_from_start(header.name_offset).ok()?;
+    let mut name_bytes = [0u8; proto::font_pack::FONT_PACK_MAX_NAME_BYTES];
+    let name_len = header.name_len as usize;
+    read_exact_file(&file, &mut name_bytes[..name_len]).ok()?;
+    let name = decode_font_pack_name(header, &name_bytes[..name_len]).ok()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some((name, header.identity))
+}
+
+/// Read the face records for a specific font pack in `/XTEINK/FONTS/`.
+pub(crate) fn read_custom_font_faces<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+    expected_identity: u64,
+) -> Option<([FontPackFaceRecord; MAX_CUSTOM_FONT_FACES], usize)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
+    let fonts = xteink.open_dir(FONT_PACK_DIR).ok()?;
+    let file = fonts.open_file_in_dir(open_name, Mode::ReadOnly).ok()?;
+    let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
+    read_exact_file(&file, &mut header_bytes).ok()?;
+    let header = FontPackHeader::decode(&header_bytes).ok()?;
+    if file.length() != header.total_len
+        || (expected_identity != 0 && header.identity != expected_identity)
+    {
+        return None;
+    }
+    let face_count = usize::from(header.face_count).min(MAX_CUSTOM_FONT_FACES);
+    let mut faces = [FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
+    file.seek_from_start(header.face_table_offset).ok()?;
+    let mut face_bytes = [0u8; FONT_PACK_FACE_RECORD_BYTES];
+    for face in faces.iter_mut().take(face_count) {
+        read_exact_file(&file, &mut face_bytes).ok()?;
+        *face = FontPackFaceRecord::decode(&face_bytes).ok()?;
+    }
+    Some((faces, face_count))
+}
+
+#[allow(dead_code)]
 pub(crate) fn read_custom_font_manifest<
     D,
     T,
@@ -416,37 +657,13 @@ where
 {
     let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let fonts = xteink.open_dir(FONT_PACK_DIR).ok()?;
-    let file = fonts
-        .open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly)
-        .ok()?;
-    let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
-    if file.read(&mut header_bytes).ok()? != FONT_PACK_HEADER_BYTES {
-        return None;
-    }
-    let header = FontPackHeader::decode(&header_bytes).ok()?;
-    if file.length() != header.total_len {
-        return None;
-    }
-    let face_count = usize::from(header.face_count).min(crate::reader_store::MAX_CUSTOM_FONT_FACES);
-    let mut faces = [FontPackFaceRecord::EMPTY; crate::reader_store::MAX_CUSTOM_FONT_FACES];
-    file.seek_from_start(header.face_table_offset).ok()?;
-    let mut face_bytes = [0u8; FONT_PACK_FACE_RECORD_BYTES];
-    for face in faces.iter_mut().take(face_count) {
-        if file.read(&mut face_bytes).ok()? != FONT_PACK_FACE_RECORD_BYTES {
-            return None;
-        }
-        *face = FontPackFaceRecord::decode(&face_bytes).ok()?;
-    }
-    file.seek_from_start(header.name_offset).ok()?;
-    let mut name_bytes = [0u8; proto::font_pack::FONT_PACK_MAX_NAME_BYTES];
-    let name_len = header.name_len as usize;
-    if file.read(&mut name_bytes[..name_len]).ok()? != name_len {
-        return None;
-    }
-    let name = decode_font_pack_name(header, &name_bytes[..name_len]).ok()?;
+    let (name, identity) = probe_custom_font_header(&fonts, FONT_PACK_FILE)?;
+    drop(fonts);
+    drop(xteink);
+    let (faces, face_count) = read_custom_font_faces(root, FONT_PACK_FILE, identity)?;
     Some(CustomFontManifest {
         name,
-        identity: header.identity,
+        identity,
         faces,
         face_count,
     })
@@ -527,47 +744,14 @@ where
 {
     let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let mut bytes = [0u8; hal_ext::nvm::WifiCredentialsRecord::ENCODED_LEN];
-    if read_two_generation(&xteink, WIFI_GENERATIONS, WIFI_DURABLE_MAGIC, &mut bytes) {
-        return hal_ext::nvm::WifiCredentialsRecord::decode(&bytes);
+    if let Some(len) =
+        read_two_generation(&xteink, WIFI_GENERATIONS, WIFI_DURABLE_MAGIC, &mut bytes)
+    {
+        return hal_ext::nvm::WifiCredentialsRecord::decode(&bytes[..len]);
     }
     let file = xteink.open_file_in_dir(WIFI_FILE, Mode::ReadOnly).ok()?;
     let len = file.read(&mut bytes).ok()?;
     hal_ext::nvm::WifiCredentialsRecord::decode(&bytes[..len])
-}
-
-pub(crate) fn load_v2_cover_cache<
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    key: &str,
-    library: &mut ReaderStore,
-) -> CoverLoadResult
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    with_v2_cover_file(root, key, Mode::ReadOnly, |file| {
-        let mut header_bytes = [0u8; COVER_HEADER_BYTES];
-        if read_exact_file(file, &mut header_bytes).is_err() {
-            return CoverLoadResult::Invalid;
-        }
-        let Ok(header) = decode_cover_header(&header_bytes) else {
-            return CoverLoadResult::Invalid;
-        };
-        // Read straight into the store's cover buffer: a stack copy here is
-        // an ~8 KB frame on a path that already runs near the stack floor.
-        if read_exact_file(file, library.cover_bits_mut()).is_err() {
-            library.clear_cover();
-            return CoverLoadResult::Invalid;
-        }
-        library.finish_cover_load(header.width, header.height);
-        CoverLoadResult::Hit
-    })
-    .unwrap_or(CoverLoadResult::Miss)
 }
 
 /// Read just the book's total page count from the V2 index header,
@@ -2119,30 +2303,6 @@ where
         !records.is_empty() && file.write(records).is_ok() || records.is_empty()
     })
     .unwrap_or(false)
-}
-
-fn with_v2_cover_file<
-    R,
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    key: &str,
-    mode: Mode,
-    f: impl for<'a> FnOnce(&File<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>) -> R,
-) -> Option<R>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
-    let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
-    let book_dir = cache.open_dir(key).ok()?;
-    let file = book_dir.open_file_in_dir(CACHE_COVER_FILE, mode).ok()?;
-    Some(f(&file))
 }
 
 fn load_v2_section_body<

@@ -46,6 +46,9 @@ STYLE_LABELS = {
     STYLE_BOLD_ITALIC: "BoldItalic",
 }
 
+DEFAULT_THRESHOLD = 128
+ITALIC_THRESHOLD = 104
+
 # Match the built-in reading sets so custom typefaces use the same line grid.
 SIZES = [
     (19, 26, 20),
@@ -109,6 +112,21 @@ def parse_args() -> argparse.Namespace:
         help=f"Output path (default: {DEFAULT_OUT}).",
     )
     build.add_argument(
+        "--threshold",
+        type=int,
+        default=DEFAULT_THRESHOLD,
+        help=f"Coverage threshold (0..=255) for upright faces (default: {DEFAULT_THRESHOLD}).",
+    )
+    build.add_argument(
+        "--italic-threshold",
+        type=int,
+        default=ITALIC_THRESHOLD,
+        help=(
+            "Coverage threshold (0..=255) for italic and bold-italic faces "
+            f"(default: {ITALIC_THRESHOLD}, matching built-in Literata italics)."
+        ),
+    )
+    build.add_argument(
         "--json",
         action="store_true",
         help="Print machine-readable summary after building.",
@@ -125,6 +143,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bold-italic", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--name", help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help=argparse.SUPPRESS)
+    parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--italic-threshold",
+        type=int,
+        default=ITALIC_THRESHOLD,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args()
@@ -174,7 +199,28 @@ def codepoints_from_ranges(ranges: list[tuple[int, int]]) -> list[int]:
     return sorted(set(values))
 
 
-def build_face(source: SourceFace, size_px: int, line_height: int, baseline: int, cps: list[int]) -> BuiltFace:
+def checked_threshold(value: int, flag: str) -> int:
+    if not 0 <= value <= 255:
+        raise ValueError(f"{flag} must be in 0..=255 (got {value})")
+    return value
+
+
+def threshold_for_source(source: SourceFace, threshold: int, italic_threshold: int) -> int:
+    if source.style in (STYLE_ITALIC, STYLE_BOLD_ITALIC) and not source.synthetic:
+        return italic_threshold
+    return threshold
+
+
+def build_face(
+    source: SourceFace,
+    size_px: int,
+    line_height: int,
+    baseline: int,
+    cps: list[int],
+    *,
+    threshold: int = DEFAULT_THRESHOLD,
+    italic_threshold: int = ITALIC_THRESHOLD,
+) -> BuiltFace:
     try:
         from fontgen_common import kerning_entries, load_font, rasterize_glyph
     except ModuleNotFoundError as exc:
@@ -184,10 +230,13 @@ def build_face(source: SourceFace, size_px: int, line_height: int, baseline: int
         ) from exc
 
     font = load_font(source.path, size_px)
+    face_threshold = threshold_for_source(source, threshold, italic_threshold)
     metric_records = bytearray()
     bitmap = bytearray()
     for code in cps:
-        width, height, x_offset, y_offset, advance, rows = rasterize_glyph(font, code)
+        width, height, x_offset, y_offset, advance, rows = rasterize_glyph(
+            font, code, threshold=face_threshold
+        )
         if width > 255 or height > 255:
             raise ValueError(
                 f"{source.path} glyph U+{code:04X} at {size_px}px is too large: {width}x{height}"
@@ -237,10 +286,20 @@ def pack_hash(data: bytes) -> int:
 
 def build_pack(args: argparse.Namespace) -> dict[str, object]:
     name = checked_name(args.name)
+    threshold = checked_threshold(args.threshold, "--threshold")
+    italic_threshold = checked_threshold(args.italic_threshold, "--italic-threshold")
     cps = codepoints_from_ranges(RANGES)
     source_faces = sources(args)
     built_faces = [
-        build_face(source, size_px, line_height, baseline, cps)
+        build_face(
+            source,
+            size_px,
+            line_height,
+            baseline,
+            cps,
+            threshold=threshold,
+            italic_threshold=italic_threshold,
+        )
         for size_px, line_height, baseline in SIZES
         for source in source_faces
     ]

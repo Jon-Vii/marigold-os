@@ -19,7 +19,6 @@ use app_core::{
 use core::sync::atomic::Ordering;
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
-use display::BAND_BYTES;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant};
 use esp_hal::gpio::Output;
@@ -69,8 +68,6 @@ pub async fn run(
     // The previous-frame buffer sits in dram2 so the radio's statics fit
     // in main DRAM; same exclusive &'static mut as the old local cell.
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
-    static TX_BAND: static_cell::StaticCell<[u8; BAND_BYTES]> = static_cell::StaticCell::new();
-    let tx_band = TX_BAND.init([0; BAND_BYTES]);
     // Present from boot until a sync session borrows it for the radio; that
     // session ends in a reset, so it never needs rebuilding.
     let mut epub_scratch = Some(scratch);
@@ -100,11 +97,16 @@ pub async fn run(
     let mut prev_prestaged = false;
     static SD_LIBRARY: ConstStaticCell<ReaderStore> = ConstStaticCell::new(ReaderStore::new());
     let sd_library = SD_LIBRARY.take();
-    // ASCII glyph metrics for the custom font pack; shared by the build's
-    // line measurement and the reading-page draw so both stay off the card.
+    // ASCII glyph metrics, non-ASCII metrics, and kerning tables for custom
+    // font packs; shared by pagination and page drawing so both stay off SD.
     static FONT_METRICS: ConstStaticCell<crate::custom_font::MetricCache> =
         ConstStaticCell::new(crate::custom_font::MetricCache::new());
     let font_metrics = FONT_METRICS.take();
+    // Persistent LRU glyph bitmap cache across page turns; cleared on pack,
+    // size, or weight switches.
+    static FONT_BITMAPS: ConstStaticCell<crate::custom_font::BitmapCache> =
+        ConstStaticCell::new(crate::custom_font::BitmapCache::new());
+    let font_bitmaps = FONT_BITMAPS.take();
 
     esp_println::println!("display: init start");
     loop {
@@ -153,7 +155,7 @@ pub async fn run(
     #[cfg(feature = "bench-serial")]
     {
         let result = crate::sd_session::with_root(&mut epd, &mut sd_cs, |root| {
-            crate::custom_font::bench::run(root, fb, sd_library, font_metrics)
+            crate::custom_font::bench::run(root, fb, sd_library, font_metrics, font_bitmaps)
         });
         esp_println::println!("bench: font_selftest ok={}", matches!(result, Ok(true)));
     }
@@ -226,7 +228,29 @@ pub async fn run(
             if progress.deadline().is_some_and(|due| due <= now) {
                 progress.flush(&mut epd, &mut sd_cs, sd_library);
             }
-            if idle_at.is_some_and(|at| at <= now) {
+            if stage_due {
+                // Stage before background idle work so the next page is ready
+                // right away (~30-60 ms) and stays staged across unrelated
+                // background spines.
+                if !next_page
+                    .stage(
+                        &mut epd,
+                        &mut sd_cs,
+                        fb,
+                        sd_library,
+                        font_metrics,
+                        font_bitmaps,
+                        panel_ready
+                            && refresh_planner.screen_on()
+                            && prev_prestaged
+                            && !sync_session.active(),
+                    )
+                    .await
+                {
+                    prev_prestaged = false;
+                }
+                crate::stack_probe::report("stage");
+            } else if idle_at.is_some_and(|at| at <= now) {
                 prepare_while_idle(
                     &mut epd,
                     &mut sd_cs,
@@ -239,26 +263,6 @@ pub async fn run(
                     &mut idle,
                 );
                 next_page.idle_ran(sd_library);
-            } else if stage_due {
-                // The panel shows a settled frame that prev_fb and its
-                // previous-frame plane (RED RAM, or DTM1 on the X3) both
-                // hold, and the reader pipeline is the task's.
-                if !next_page
-                    .stage(
-                        &mut epd,
-                        fb,
-                        tx_band,
-                        sd_library,
-                        panel_ready
-                            && refresh_planner.screen_on()
-                            && prev_prestaged
-                            && !sync_session.active(),
-                    )
-                    .await
-                {
-                    prev_prestaged = false;
-                }
-                crate::stack_probe::report("stage");
             }
             continue;
         };
@@ -331,7 +335,8 @@ pub async fn run(
                         request,
                         sd_library,
                         font_metrics,
-                        tx_band,
+                        font_bitmaps,
+                        epub_scratch.as_deref_mut(),
                     )
                 {
                     crate::views::render(fb, request, sd_library);
@@ -368,7 +373,6 @@ pub async fn run(
                         &mut epd,
                         fb,
                         prev_fb,
-                        tx_band,
                         refresh_planner.screen_on(),
                         mode,
                         prev_prestaged,
@@ -380,7 +384,6 @@ pub async fn run(
                         &mut epd,
                         fb,
                         prev_fb,
-                        tx_band,
                         refresh_planner.screen_on(),
                         mode,
                         prev_prestaged,
@@ -399,12 +402,12 @@ pub async fn run(
                                 sd_library.covers_global_page(index as usize, request.page)
                             })
                         && sd_library.type_settings() == request.type_settings()
+                        && (request.font_family != display::font::FontFamily::Custom
+                            || sd_library.active_custom_font() == request.custom_font_index)
                         && sd_library.portrait() == app_core::is_portrait(request.orientation);
                     prev_fb.copy_from(fb);
                     let prestage_start = Instant::now();
-                    prev_prestaged = display_flush::prestage_previous(&mut epd, fb, tx_band)
-                        .await
-                        .is_ok();
+                    prev_prestaged = display_flush::prestage_previous(&mut epd, fb).await.is_ok();
                     let stage_note = stage.label();
                     // On a staged page layout_ms is the check that it still
                     // holds and flush_ms has no BW write in it.
@@ -434,7 +437,16 @@ pub async fn run(
                     // Draw the staged page again from scratch and compare.
                     #[cfg(feature = "bench-serial")]
                     if staged {
-                        crate::next_page::check_staged(fb, prev_fb, request, sd_library);
+                        crate::next_page::check_staged(
+                            &mut epd,
+                            &mut sd_cs,
+                            fb,
+                            prev_fb,
+                            request,
+                            sd_library,
+                            font_metrics,
+                            font_bitmaps,
+                        );
                     }
                     // Keep the current chapter tracking the page just shown, past
                     // the reducer's 128-chapter cap. Cheap in-RAM check; only the
@@ -521,7 +533,6 @@ pub async fn run(
                     &mut epd,
                     fb,
                     prev_fb,
-                    tx_band,
                     refresh_planner.screen_on(),
                     RefreshMode::Full,
                     prev_prestaged,
@@ -621,7 +632,6 @@ pub async fn run(
                             &mut epd,
                             fb,
                             prev_fb,
-                            tx_band,
                             refresh_planner.screen_on(),
                             mode,
                             prev_prestaged,
@@ -651,6 +661,7 @@ pub async fn run(
                     &mut sd_cs,
                     sd_library,
                     font_metrics,
+                    font_bitmaps,
                     &mut epub_scratch,
                     &mut sync_session,
                     &mut progress,
@@ -664,30 +675,35 @@ pub async fn run(
 }
 
 pub(crate) fn pending_reader_matches(command: StorageCommand, request: RenderRequest) -> bool {
-    let (book_id, type_settings, portrait) = match command {
+    let (book_id, type_settings, custom_font_index, portrait) = match command {
         StorageCommand::OpenBook {
             book_id,
             type_settings,
+            custom_font_index,
             portrait,
             ..
         }
         | StorageCommand::ExtendSection {
             book_id,
             type_settings,
+            custom_font_index,
             portrait,
             ..
         }
         | StorageCommand::JumpChapter {
             book_id,
             type_settings,
+            custom_font_index,
             portrait,
             ..
-        } => (book_id, type_settings, portrait),
+        } => (book_id, type_settings, custom_font_index, portrait),
         _ => return false,
     };
     request.view == AppView::Reading
         && request.book_id == book_id
         && request.type_settings() == type_settings
+        && (request.font_family != display::font::FontFamily::Custom
+            || request.custom_font_index == custom_font_index)
         && app_core::is_portrait(request.orientation) == portrait
 }
 
@@ -940,12 +956,12 @@ fn send_library_event(event: &LibraryEvent) {
 
 /// Draws a reading page that needs the card, in one SD session: one set in
 /// a custom face from the card, or one with images, whose rows stream from
-/// the book's packs through `band`. The band is the panel transfer buffer:
-/// flushes and prestages fill it a band at a time just before sending, so
-/// nothing in it outlives a transfer, and it is idle while a frame draws.
-/// False when the page needs no card, or the session cannot open; the
-/// caller then draws it from RAM, with the built-in face and image
-/// placeholders, and never leaves the previous frame up.
+/// the book's packs through the idle EPUB compressed scratch buffer.
+/// False when the page needs no card, the scratch is loaned to a sync
+/// session, or the session cannot open; the caller then draws it from RAM,
+/// with the built-in face and image placeholders, and never leaves the
+/// previous frame up.
+#[allow(clippy::too_many_arguments)]
 fn render_reader_from_card(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
@@ -953,13 +969,26 @@ fn render_reader_from_card(
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
-    band: &mut [u8; BAND_BYTES],
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    epub_scratch: Option<&mut ReaderCacheScratch<'static>>,
 ) -> bool {
     if !crate::views::reader_reads_card(request, sd_library) {
         return false;
     }
+    let Some(scratch) = epub_scratch else {
+        return false;
+    };
+    let band = scratch.image_band_mut();
     crate::sd_session::with_root(epd, sd_cs, |root| {
-        crate::views::render_reader_from_root(fb, request, sd_library, font_metrics, root, band)
+        crate::views::render_reader_from_root(
+            fb,
+            request,
+            sd_library,
+            font_metrics,
+            font_bitmaps,
+            root,
+            band,
+        )
     })
     .unwrap_or(false)
 }
@@ -975,23 +1004,40 @@ fn open_loading_plate_request(
     last_request: Option<RenderRequest>,
     last_reader_render_ready: bool,
 ) -> Option<RenderRequest> {
-    let (book_id, index, target_pages, type_settings, portrait) = match *command {
+    let (book_id, index, target_pages, type_settings, custom_font_index, portrait) = match *command
+    {
         StorageCommand::OpenBook {
             book_id,
             index,
             target_pages,
             type_settings,
+            custom_font_index,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            target_pages,
+            type_settings,
+            custom_font_index,
+            portrait,
+        ),
         StorageCommand::ExtendSection {
             book_id,
             index,
             target_pages,
             type_settings,
+            custom_font_index,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            target_pages,
+            type_settings,
+            custom_font_index,
+            portrait,
+        ),
         _ => return None,
     };
     // Only SD books re-paginate and route to the reader loading plate; the
@@ -1000,6 +1046,8 @@ fn open_loading_plate_request(
         return None;
     }
     if sd_library.type_settings() == type_settings
+        && (type_settings.family != display::font::FontFamily::Custom
+            || sd_library.active_custom_font() == custom_font_index)
         && sd_library.portrait() == portrait
         && sd_library.has_prepared_page(index as usize, target_pages as u32)
     {
@@ -1013,7 +1061,9 @@ fn open_loading_plate_request(
     request.line_spacing = type_settings.spacing;
     request.font_weight = type_settings.weight;
     request.font_family = type_settings.family;
+    request.custom_font_index = custom_font_index;
     request.alignment = type_settings.alignment;
+    request.margins = type_settings.margins;
     // Continuation steps keep the same loading plate. Repainting it between
     // spines adds a full panel refresh to every preparation step. The plate
     // shows no page, so a resume whose target only resolved after the first
@@ -1042,6 +1092,7 @@ fn handle_storage_command(
     sd_cs: &mut Output<'static>,
     sd_library: &mut ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     progress: &mut ProgressJournal,
@@ -1101,14 +1152,16 @@ fn handle_storage_command(
                 esp_println::println!("wifi: no saved network");
             }
             reader_cache::load_custom_font_manifest(epd, sd_cs, sd_library);
+            font_metrics.clear();
+            font_bitmaps.clear();
             send_library_event(&LibraryEvent::CustomFont {
-                available: sd_library.custom_font_available(),
+                count: sd_library.custom_font_count(),
             });
             if crate::library_sd::load_catalog_cache(epd, sd_cs, sd_library) {
                 // Restored goes out first so the very next Home repaint
                 // already shows the saved book; the Scanned default then
                 // sees an SD book active and leaves it alone.
-                restore_saved_state(epd, sd_cs, sd_library, state_restored);
+                restore_saved_state(epd, sd_cs, sd_library, font_bitmaps, state_restored);
                 // With nothing restored, the title page defaults to the first
                 // book; the cached load reads no list entries, so stage its
                 // record for the label.
@@ -1123,11 +1176,13 @@ fn handle_storage_command(
         }
         StorageCommand::RefreshCatalog => {
             reader_cache::load_custom_font_manifest(epd, sd_cs, sd_library);
+            font_metrics.clear();
+            font_bitmaps.clear();
             send_library_event(&LibraryEvent::CustomFont {
-                available: sd_library.custom_font_available(),
+                count: sd_library.custom_font_count(),
             });
             crate::library_sd::scan_books(epd, sd_cs, sd_library);
-            restore_saved_state(epd, sd_cs, sd_library, state_restored);
+            restore_saved_state(epd, sd_cs, sd_library, font_bitmaps, state_restored);
             send_library_event(&LibraryEvent::Scanned {
                 count: sd_library.catalog_count_u16(),
             });
@@ -1139,6 +1194,7 @@ fn handle_storage_command(
             chapter,
             target_pages,
             type_settings,
+            custom_font_index,
             portrait,
         }
         | StorageCommand::ExtendSection {
@@ -1148,6 +1204,7 @@ fn handle_storage_command(
             chapter,
             target_pages,
             type_settings,
+            custom_font_index,
             portrait,
         } => {
             *pending_reader = None;
@@ -1181,10 +1238,24 @@ fn handle_storage_command(
             // the card rather than the list window. A failure leaves the entry
             // unset and the open falls through to the usual bad-index error.
             crate::library_sd::load_active_entry(epd, sd_cs, sd_library, index as usize);
-            // Adopt the command's type settings before the RAM fast path:
-            // a settings change drops the loaded page coverage, so the
-            // request falls through to the cache load/rebuild below.
+            // Adopt the command's type settings and selected custom font pack
+            // before the RAM fast path: a settings or pack change drops the
+            // loaded page coverage and clears the bitmap cache so the request
+            // falls through to the cache load/rebuild below.
+            let prev_settings = sd_library.type_settings();
+            let font_changed = type_settings.family == display::font::FontFamily::Custom
+                && sd_library.select_custom_font(custom_font_index);
+            if font_changed
+                || prev_settings.family != type_settings.family
+                || prev_settings.size != type_settings.size
+                || prev_settings.weight != type_settings.weight
+            {
+                font_bitmaps.clear();
+            }
             sd_library.set_layout(type_settings, portrait);
+            if type_settings.family == display::font::FontFamily::Custom {
+                reader_cache::ensure_active_custom_font_faces(epd, sd_cs, sd_library);
+            }
             // A fresh selection (chapter 0, page 0) resumes from the
             // book's own saved position; explicit page requests pass
             // through untouched. Extends never resume.
@@ -1325,6 +1396,7 @@ fn handle_storage_command(
                     chapter,
                     target_pages,
                     type_settings,
+                    custom_font_index,
                     portrait,
                 });
                 return;
@@ -1432,6 +1504,7 @@ fn handle_storage_command(
             index,
             chapter,
             type_settings,
+            custom_font_index,
             portrait,
         } => {
             *pending_reader = None;
@@ -1440,7 +1513,20 @@ fn handle_storage_command(
                 return;
             }
             crate::library_sd::load_active_entry(epd, sd_cs, sd_library, index as usize);
+            let prev_settings = sd_library.type_settings();
+            let font_changed = type_settings.family == display::font::FontFamily::Custom
+                && sd_library.select_custom_font(custom_font_index);
+            if font_changed
+                || prev_settings.family != type_settings.family
+                || prev_settings.size != type_settings.size
+                || prev_settings.weight != type_settings.weight
+            {
+                font_bitmaps.clear();
+            }
             sd_library.set_layout(type_settings, portrait);
+            if type_settings.family == display::font::FontFamily::Custom {
+                reader_cache::ensure_active_custom_font_faces(epd, sd_cs, sd_library);
+            }
             // The TOC is still in the buffer; resolve the chapter's start page
             // before loading the section overwrites it. Re-ensure the window
             // covers the selection in case it slid since the overview render.
@@ -1653,6 +1739,7 @@ fn restore_saved_state(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
     library: &mut ReaderStore,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
     state_restored: &mut bool,
 ) {
     if *state_restored || library.catalog_is_empty() {
@@ -1684,6 +1771,32 @@ fn restore_saved_state(
         record.chapter,
         record.screen
     );
+    // Match the saved custom font by pack identity so adding/reordering .FNT
+    // files on the SD card restores the exact typeface. Legacy V4/V5 records
+    // carry identity 0 and fall back to slot 0 when any pack is installed.
+    let (restored_family, restored_custom_index) = if record.font_family
+        == display::font::FontFamily::Custom as u8
+    {
+        if record.custom_font_identity != 0 {
+            if let Some(slot) = library.find_custom_font_by_identity(record.custom_font_identity) {
+                (record.font_family, slot)
+            } else {
+                (display::font::FontFamily::Literata as u8, 0)
+            }
+        } else if library.custom_font_available() {
+            (record.font_family, 0)
+        } else {
+            (display::font::FontFamily::Literata as u8, 0)
+        }
+    } else {
+        (record.font_family, 0)
+    };
+    if restored_family == display::font::FontFamily::Custom as u8 {
+        if library.select_custom_font(restored_custom_index) {
+            font_bitmaps.clear();
+        }
+        reader_cache::ensure_active_custom_font_faces(epd, sd_cs, library);
+    }
     // Stage the restored book's catalog entry so the colophon/page-count reads
     // below resolve it, and so the first Home paint names it before any open.
     crate::library_sd::load_active_entry(epd, sd_cs, library, usize::from(index));
@@ -1704,9 +1817,11 @@ fn restore_saved_state(
         font_size: record.font_size,
         line_spacing: record.line_spacing,
         font_weight: record.font_weight,
-        font_family: record.font_family,
+        font_family: restored_family,
+        custom_font_index: restored_custom_index,
         front_buttons: record.front_buttons,
         alignment: record.alignment,
+        margins: record.margins,
     });
 }
 
@@ -1771,8 +1886,13 @@ fn sleep_request_from_saved_state(
             .unwrap_or(display::font::FontWeight::Normal),
         font_family: display::font::FontFamily::from_u8(record.font_family)
             .unwrap_or(display::font::FontFamily::Literata),
+        custom_font_index: library
+            .find_custom_font_by_identity(record.custom_font_identity)
+            .unwrap_or(0),
         alignment: display::font::Alignment::from_u8(record.alignment)
             .unwrap_or(display::font::Alignment::Justified),
+        margins: display::font::Margins::from_u8(record.margins)
+            .unwrap_or(display::font::Margins::Narrow),
         last_button: None,
         aux_raw: 0,
         nav_raw: 0,
@@ -1810,6 +1930,11 @@ fn progress_record(
     } else {
         record.chapter
     };
+    let custom_font_identity = if record.font_family == display::font::FontFamily::Custom as u8 {
+        sd_library.custom_font_identity_at(record.custom_font_index)
+    } else {
+        0
+    };
     AppStateRecord {
         book_id: record.book_id,
         chapter,
@@ -1823,8 +1948,10 @@ fn progress_record(
         font_family: record.font_family,
         front_buttons: record.front_buttons,
         alignment: record.alignment,
+        margins: record.margins,
         source_hash,
         source_size,
+        custom_font_identity,
     }
 }
 

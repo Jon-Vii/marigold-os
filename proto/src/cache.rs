@@ -53,7 +53,12 @@ pub const CACHE_VERSION: u16 = 1;
 // with only that is stamped 30, keeping its cover page's v27 layout until
 // a fresh build shows the cover. A v27 book with any other image rebuilds,
 // and one with none is stamped 30.
-pub const CACHE_V2_VERSION: u16 = 30;
+// Bumped 30 -> 31 when progressive JPEGs (SOF2) became supported and dithering
+// switched to perceptual tone-mapped Atkinson: a book cached under v30 may have
+// laid out progressive JPEGs as alt-text placeholders and keeps v2 IMAGES.BIN
+// + old dither packs, so rejecting v30 forces a clean rebuild into v31 / index
+// v3. v27 remains accepted through the one-time image check as before.
+pub const CACHE_V2_VERSION: u16 = 31;
 const CACHE_V2_COMPAT_VERSION: u16 = 27;
 pub const CACHE_ROOT_DIR: &str = "XTEINK";
 pub const CACHE_DIR: &str = "CACHE";
@@ -1056,6 +1061,7 @@ fn align_byte(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -1064,6 +1070,7 @@ fn align_from_byte(byte: u8) -> Result<TextAlign, CacheError> {
         0 => Ok(TextAlign::Left),
         1 => Ok(TextAlign::Center),
         2 => Ok(TextAlign::Justify),
+        3 => Ok(TextAlign::Right),
         _ => Err(CacheError::BadLength),
     }
 }
@@ -1403,15 +1410,15 @@ mod tests {
         let mut v26 = header_bytes;
         v26[4..6].copy_from_slice(&26u16.to_le_bytes());
         assert_eq!(decode_book_v2_header(&v26), Err(CacheError::BadVersion));
-        // v28 and v29 lived only on development devices, laid out without
-        // inline images or without JPEGs: they rebuild.
-        for version in [28u16, 29] {
+        // v28, v29, and v30 predate inline images, JPEGs, or progressive SOF2
+        // + perceptual Atkinson packs: they rebuild.
+        for version in [28u16, 29, 30] {
             let mut old = header_bytes;
             old[4..6].copy_from_slice(&version.to_le_bytes());
             assert_eq!(decode_book_v2_header(&old), Err(CacheError::BadVersion));
             assert!(!book_v2_predates_images(&old));
         }
-        assert_eq!(CACHE_V2_VERSION, 30);
+        assert_eq!(CACHE_V2_VERSION, 31);
         assert!(!old.generated_toc);
         assert!(old.partial);
         assert_eq!(old.total_pages, header.total_pages);

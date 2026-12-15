@@ -673,24 +673,9 @@ fn a_huge_frame_with_little_data_fails_fast() {
 }
 
 #[test]
-fn progressive_arithmetic_lossless_and_cmyk_are_unsupported() {
-    let progressive = encode(
-        32,
-        32,
-        15,
-        Settings {
-            progressive: true,
-            ..PLAIN
-        },
-    );
-    let info = probe(&progressive).unwrap();
-    assert_eq!(info.coding, 0xC2);
-    assert_eq!((info.width, info.height), (32, 32));
-    assert_eq!(info.check(), Err(JpegError::Unsupported));
-    assert_eq!(decode_err(&progressive), JpegError::Unsupported);
-
-    // The same file's SOF0 relabelled: arithmetic (SOF9), lossless (SOF3),
-    // differential (SOF5), and 12-bit samples.
+fn arithmetic_lossless_and_cmyk_are_unsupported() {
+    // Baseline relabelled: arithmetic (SOF9), lossless (SOF3), differential
+    // (SOF5), and 12-bit samples are unsupported; SOF1 and SOF2 are supported.
     let baseline = encode(32, 32, 16, PLAIN);
     let sof = (0..baseline.len())
         .find(|&at| baseline[at] == 0xFF && baseline[at + 1] == 0xC0)
@@ -1900,4 +1885,750 @@ fn a_scan_of_only_restart_markers_fails_at_once() {
     let mut decoder = JpegDecoder::new(&mut scratch, 40, 16).unwrap();
     assert_eq!(decoder.feed(&late, &mut sink), Err(JpegError::Truncated));
     assert_eq!(decoder.blocks, 1);
+}
+
+/// A progressive scan specification for [`write_progressive`].
+struct ProgScan<'a> {
+    members: &'a [usize],
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+}
+
+/// Writes a real progressive (SOF2) JPEG using `spec`'s geometry and `scans`
+/// (spectral selection and successive approximation, with EOBRUN, ZRL, and
+/// restart intervals), returning the file and exact float-IDCT luma reference.
+fn write_progressive(spec: &Spec, scans: &[ProgScan<'_>]) -> (Vec<u8>, Vec<u8>) {
+    let (width, height) = (spec.width, spec.height);
+    let max_x = spec
+        .comps
+        .iter()
+        .map(|c| usize::from(c.across))
+        .max()
+        .unwrap();
+    let max_y = spec
+        .comps
+        .iter()
+        .map(|c| usize::from(c.down))
+        .max()
+        .unwrap();
+    let mcus_x = width.div_ceil(8 * max_x);
+    let mcus_y = height.div_ceil(8 * max_y);
+    let quant_of = |id: u8| {
+        spec.quant
+            .iter()
+            .find(|table| table.0 == id)
+            .map(|table| table.2)
+            .unwrap()
+    };
+    let mut blocks: Vec<(usize, usize, Vec<[i32; 64]>)> = Vec::new();
+    let mut luma = Vec::new();
+    for (index, comp) in spec.comps.iter().enumerate() {
+        let comp_w = (width * usize::from(comp.across)).div_ceil(max_x);
+        let comp_h = (height * usize::from(comp.down)).div_ceil(max_y);
+        let grid_w = mcus_x * usize::from(comp.across);
+        let grid_h = mcus_y * usize::from(comp.down);
+        let samples = plane(comp_w, comp_h, spec.seed + index as u64);
+        let quant = quant_of(comp.quant);
+        let mut grid = Vec::with_capacity(grid_w * grid_h);
+        let mut decoded = vec![0u8; grid_w * 8 * grid_h * 8];
+        for by in 0..grid_h {
+            for bx in 0..grid_w {
+                let patch: [f64; 64] = core::array::from_fn(|at| {
+                    let px = (bx * 8 + at % 8).min(comp_w - 1);
+                    let py = (by * 8 + at / 8).min(comp_h - 1);
+                    f64::from(samples[py * comp_w + px])
+                });
+                let q = quantize_block(&patch, &quant);
+                if index == 0 {
+                    let pixels = reconstruct(&q, &quant);
+                    for py in 0..8 {
+                        for px in 0..8 {
+                            decoded[(by * 8 + py) * grid_w * 8 + bx * 8 + px] = pixels[py * 8 + px];
+                        }
+                    }
+                }
+                grid.push(q);
+            }
+        }
+        if index == 0 {
+            let sx = usize::from(max_x > usize::from(comp.across));
+            let sy = usize::from(max_y > usize::from(comp.down));
+            luma.reserve(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    luma.push(decoded[(y >> sy) * grid_w * 8 + (x >> sx)]);
+                }
+            }
+        }
+        blocks.push((grid_w, comp_h, grid));
+    }
+
+    let mut file = vec![0xFF, SOI];
+    let segment = |file: &mut Vec<u8>, code: u8, body: &[u8]| {
+        file.extend_from_slice(&[0xFF, code]);
+        file.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+        file.extend_from_slice(body);
+    };
+    if spec.jfif {
+        segment(&mut file, APP0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    }
+    for (id, wide, table) in &spec.quant {
+        let mut body = vec![u8::from(*wide) << 4 | id];
+        for &natural in &ZIGZAG {
+            let value = table[usize::from(natural)];
+            if *wide {
+                body.extend_from_slice(&value.to_be_bytes());
+            } else {
+                body.push(value as u8);
+            }
+        }
+        segment(&mut file, DQT, &body);
+    }
+    let mut sof = vec![8];
+    sof.extend_from_slice(&(height as u16).to_be_bytes());
+    sof.extend_from_slice(&(width as u16).to_be_bytes());
+    sof.push(spec.comps.len() as u8);
+    for comp in &spec.comps {
+        sof.extend_from_slice(&[comp.id, comp.across << 4 | comp.down, comp.quant]);
+    }
+    segment(&mut file, 0xC2, &sof);
+    let standard = standard_tables();
+    // Build a complete progressive AC Huffman table that includes EOB0..EOB14
+    // (0x00, 0x10..=0xE0), ZRL (0xF0), and all (run, size) pairs for size 1..=11
+    // (192 symbols total: 128 codes of length 8 + 64 codes of length 9? Even
+    // simpler: 128 of length 7 + 128 of length 8? 128/128 + ... wait: 192 symbols:
+    // 64 of length 7 + 128 of length 8: 64/128 + 128/256 = 1/2 + 1/2 = 1.0, exact!).
+    let mut prog_ac_syms = Vec::with_capacity(192);
+    for r in 0u8..16 {
+        prog_ac_syms.push(r << 4);
+    }
+    for r in 0u8..16 {
+        for s in 1u8..=11 {
+            prog_ac_syms.push((r << 4) | s);
+        }
+    }
+    assert_eq!(prog_ac_syms.len(), 192);
+    let mut prog_ac_counts = [0u8; 16];
+    prog_ac_counts[6] = 64; // length 7
+    prog_ac_counts[7] = 127; // length 8
+    prog_ac_counts[8] = 1; // length 9 (leaves all-1s code unused per JPEG spec)
+    let mut defined = Vec::new();
+    for comp in &spec.comps {
+        for (class, id) in [(0u8, comp.dc), (1, comp.ac)] {
+            if defined.contains(&(class, id)) {
+                continue;
+            }
+            defined.push((class, id));
+            let mut body = vec![class << 4 | id];
+            if class == 0 {
+                let (counts, symbols) = &standard[usize::from(id & 1)];
+                body.extend_from_slice(counts);
+                body.extend_from_slice(symbols);
+            } else {
+                body.extend_from_slice(&prog_ac_counts);
+                body.extend_from_slice(&prog_ac_syms);
+            }
+            segment(&mut file, DHT, &body);
+        }
+    }
+    if spec.restart > 0 {
+        segment(&mut file, DRI, &spec.restart.to_be_bytes());
+    }
+
+    let category = |value: i32| 32 - value.unsigned_abs().leading_zeros();
+    let extra = |value: i32, size: u32| {
+        if value < 0 {
+            (value + (1 << size) - 1) as u32
+        } else {
+            value as u32
+        }
+    };
+
+    for ps in scans {
+        let mut sos = vec![ps.members.len() as u8];
+        for &index in ps.members {
+            let comp = &spec.comps[index];
+            sos.extend_from_slice(&[comp.id, comp.dc << 4 | comp.ac]);
+        }
+        sos.extend_from_slice(&[ps.ss, ps.se, (ps.ah << 4) | ps.al]);
+        segment(&mut file, SOS, &sos);
+
+        let mut mcus: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        if ps.members.len() > 1 {
+            for my in 0..mcus_y {
+                for mx in 0..mcus_x {
+                    let mut units = Vec::new();
+                    for &index in ps.members {
+                        let comp = &spec.comps[index];
+                        for dy in 0..usize::from(comp.down) {
+                            for dx in 0..usize::from(comp.across) {
+                                units.push((
+                                    index,
+                                    mx * usize::from(comp.across) + dx,
+                                    my * usize::from(comp.down) + dy,
+                                ));
+                            }
+                        }
+                    }
+                    mcus.push(units);
+                }
+            }
+        } else {
+            let index = ps.members[0];
+            let comp = &spec.comps[index];
+            let comp_w = (width * usize::from(comp.across)).div_ceil(max_x);
+            let comp_h = blocks[index].1;
+            for by in 0..comp_h.div_ceil(8) {
+                for bx in 0..comp_w.div_ceil(8) {
+                    mcus.push(vec![(index, bx, by)]);
+                }
+            }
+        }
+
+        let mut bits = BitWriter {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        };
+        let mut preds = vec![0i32; spec.comps.len()];
+        let mut marker = 0u8;
+        let mut eobrun = 0u16;
+        let mut pending_ref_bits: Vec<u32> = Vec::new();
+        let flush_eob = |bits: &mut BitWriter,
+                         eobrun: &mut u16,
+                         pending: &mut Vec<u32>,
+                         ac_codes: &[(u32, u32); 256]| {
+            if *eobrun > 0 {
+                let n = *eobrun;
+                let r = 15 - n.leading_zeros() as usize;
+                let (code, len) = ac_codes[r << 4];
+                bits.put(code, len);
+                if r > 0 {
+                    bits.put(u32::from(n - (1 << r)), r as u32);
+                }
+                for &b in pending.iter() {
+                    bits.put(b, 1);
+                }
+                pending.clear();
+                *eobrun = 0;
+            }
+        };
+
+        let ac_codes0 = codes(&prog_ac_counts, &prog_ac_syms);
+
+        for (number, units) in mcus.iter().enumerate() {
+            if spec.restart > 0 && number > 0 && number % usize::from(spec.restart) == 0 {
+                flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, &ac_codes0);
+                bits.flush();
+                bits.out.extend_from_slice(&[0xFF, 0xD0 + marker]);
+                marker = (marker + 1) & 7;
+                preds.fill(0);
+            }
+            for &(index, bx, by) in units {
+                let comp = &spec.comps[index];
+                let (grid_w, _, grid) = &blocks[index];
+                let block = &grid[by * grid_w + bx];
+                if ps.ss == 0 && ps.ah == 0 {
+                    let dc = codes(
+                        &standard[usize::from(comp.dc & 1)].0,
+                        &standard[usize::from(comp.dc & 1)].1,
+                    );
+                    let shifted = block[0] >> ps.al;
+                    let diff = shifted - preds[index];
+                    preds[index] = shifted;
+                    let size = category(diff);
+                    let (code, len) = dc[size as usize];
+                    bits.put(code, len);
+                    bits.put(extra(diff, size), size);
+                } else if ps.ss == 0 {
+                    let bit = ((block[0] >> ps.al) & 1) as u32;
+                    bits.put(bit, 1);
+                } else if ps.ah == 0 {
+                    let ac = &ac_codes0;
+                    let mut run = 0usize;
+                    let mut any = false;
+                    for k in usize::from(ps.ss)..=usize::from(ps.se) {
+                        let raw = block[usize::from(ZIGZAG[k])];
+                        let val = if raw >= 0 {
+                            raw >> ps.al
+                        } else {
+                            -((-raw) >> ps.al)
+                        };
+                        if val == 0 {
+                            run += 1;
+                            continue;
+                        }
+                        if !any {
+                            flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, ac);
+                            any = true;
+                        }
+                        while run >= 16 {
+                            let (code, len) = ac[0xF0];
+                            bits.put(code, len);
+                            run -= 16;
+                        }
+                        let size = category(val);
+                        let (code, len) = ac[(run << 4) | size as usize];
+                        bits.put(code, len);
+                        bits.put(extra(val, size), size);
+                        run = 0;
+                    }
+                    if !any {
+                        eobrun += 1;
+                        if eobrun == 0x7FFF {
+                            flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, ac);
+                        }
+                    } else if run > 0 {
+                        eobrun += 1;
+                    }
+                } else {
+                    // AC refinement scan (ITU-T T.81 G.1.2.3).
+                    let ac = &ac_codes0;
+                    let mut run = 0usize;
+                    let mut ref_bits: Vec<u32> = Vec::new();
+                    let mut zrl_refs: Vec<Vec<u32>> = Vec::new();
+                    let mut any_new = false;
+                    for k in usize::from(ps.ss)..=usize::from(ps.se) {
+                        let raw = block[usize::from(ZIGZAG[k])];
+                        let abs_shifted = raw.unsigned_abs() >> ps.al;
+                        if abs_shifted == 0 {
+                            run += 1;
+                            if run == 16 {
+                                zrl_refs.push(core::mem::take(&mut ref_bits));
+                                run = 0;
+                            }
+                            continue;
+                        }
+                        let prev_nz = (abs_shifted >> 1) != 0;
+                        if prev_nz {
+                            ref_bits.push(abs_shifted & 1);
+                            continue;
+                        }
+                        // Newly nonzero coefficient at this bit plane!
+                        if !any_new {
+                            flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, ac);
+                            any_new = true;
+                        }
+                        for zr in zrl_refs.drain(..) {
+                            let (code, len) = ac[0xF0];
+                            bits.put(code, len);
+                            for b in zr {
+                                bits.put(b, 1);
+                            }
+                        }
+                        let (code, len) = ac[(run << 4) | 1];
+                        bits.put(code, len);
+                        bits.put(u32::from(raw > 0), 1);
+                        for &b in &ref_bits {
+                            bits.put(b, 1);
+                        }
+                        ref_bits.clear();
+                        run = 0;
+                    }
+                    if !any_new {
+                        for zr in zrl_refs.drain(..) {
+                            pending_ref_bits.extend(zr);
+                        }
+                        pending_ref_bits.extend_from_slice(&ref_bits);
+                        eobrun += 1;
+                        if eobrun == 0x7FFF {
+                            flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, ac);
+                        }
+                    } else if run > 0 || !zrl_refs.is_empty() || !ref_bits.is_empty() {
+                        for zr in zrl_refs.drain(..) {
+                            pending_ref_bits.extend(zr);
+                        }
+                        pending_ref_bits.extend_from_slice(&ref_bits);
+                        eobrun += 1;
+                    }
+                }
+            }
+        }
+        flush_eob(&mut bits, &mut eobrun, &mut pending_ref_bits, &ac_codes0);
+        bits.flush();
+        file.extend_from_slice(&bits.out);
+    }
+    file.extend_from_slice(&[0xFF, EOI]);
+    (file, luma)
+}
+
+#[test]
+fn progressive_buffered_matches_zune_across_samplings_and_sizes() {
+    let mut seed = 100u64;
+    for color in [false, true] {
+        for (idx, &sampling) in SAMPLINGS.iter().enumerate() {
+            if !color && idx > 0 {
+                continue;
+            }
+            for &(width, height) in &[(1, 1), (7, 9), (17, 33), (33, 17), (64, 48), (100, 75)] {
+                seed += 1;
+                let base_settings = Settings {
+                    color,
+                    sampling,
+                    quality: 85,
+                    restart: if seed % 3 == 0 { Some(3) } else { None },
+                    optimized: false,
+                    progressive: false,
+                };
+                let baseline = encode(width, height, seed, base_settings);
+                let file = encode(
+                    width,
+                    height,
+                    seed,
+                    Settings {
+                        progressive: true,
+                        ..base_settings
+                    },
+                );
+                let info = probe(&file).unwrap();
+                assert_eq!(info.coding, 0xC2);
+                assert!(info.is_supported());
+                // Compare against the interleaved baseline twin (which itself is
+                // verified against zune-jpeg; zune-jpeg 0.5.15 mis-decodes
+                // jpeg-encoder's non-interleaved subsampled scans).
+                let expected = decode(&baseline, (width as u32, height as u32)).unwrap();
+                // Give enough scratch for full 64 coefficients per block so
+                // buffered progressive decodes all scans at full accuracy.
+                let blocks = width.div_ceil(8) * height.div_ceil(8);
+                let mut scratch = vec![0xA5; FIXED_SCRATCH + 20 * width + blocks * 128 + 1024];
+                let got =
+                    decode_in(&file, (width as u32, height as u32), &mut scratch, |n| n).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "color={color} sampling={sampling:?} {width}x{height} differs from baseline"
+                );
+                // Byte-by-byte streaming gives identical output.
+                if width <= 64 {
+                    scratch.fill(0x5A);
+                    let streamed =
+                        decode_in(&file, (width as u32, height as u32), &mut scratch, |_| 1)
+                            .unwrap();
+                    assert_eq!(streamed, got, "byte-by-byte mismatch {width}x{height}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn progressive_successive_approximation_matches_zune() {
+    for (factors, restart) in [
+        (&[(2, 2), (1, 1), (1, 1)][..], 0u16),
+        (&[(2, 2), (1, 1), (1, 1)][..], 3),
+        (&[(1, 1), (1, 1), (1, 1)][..], 0),
+        (&[(2, 1), (1, 1), (1, 1)][..], 2),
+        (&[(1, 1)][..], 0),
+        (&[(1, 1)][..], 5),
+    ] {
+        let mut s = spec(factors);
+        s.width = 45;
+        s.height = 37;
+        s.restart = restart;
+        let all: Vec<usize> = (0..factors.len()).collect();
+        let mut scans = vec![
+            // DC first scan at Al=1, then DC refine to Al=0
+            ProgScan {
+                members: &all,
+                ss: 0,
+                se: 0,
+                ah: 0,
+                al: 1,
+            },
+            ProgScan {
+                members: &all,
+                ss: 0,
+                se: 0,
+                ah: 1,
+                al: 0,
+            },
+            // Low-frequency AC band 1..=5 at Al=1, then refine to Al=0
+            ProgScan {
+                members: &[0],
+                ss: 1,
+                se: 5,
+                ah: 0,
+                al: 1,
+            },
+            ProgScan {
+                members: &[0],
+                ss: 1,
+                se: 5,
+                ah: 1,
+                al: 0,
+            },
+            // High-frequency AC band 6..=63 at Al=1, then refine to Al=0
+            ProgScan {
+                members: &[0],
+                ss: 6,
+                se: 63,
+                ah: 0,
+                al: 1,
+            },
+            ProgScan {
+                members: &[0],
+                ss: 6,
+                se: 63,
+                ah: 1,
+                al: 0,
+            },
+        ];
+        // Add trailing chroma AC scans (must be skipped cleanly before EOI).
+        if factors.len() == 3 {
+            scans.push(ProgScan {
+                members: &[1],
+                ss: 1,
+                se: 63,
+                ah: 0,
+                al: 0,
+            });
+            scans.push(ProgScan {
+                members: &[2],
+                ss: 1,
+                se: 63,
+                ah: 0,
+                al: 0,
+            });
+        }
+        let (file, reference) = write_progressive(&s, &scans);
+        let (_, _, zune) = zune_luma(&file);
+        let (m, w) = difference(&reference, &zune);
+        assert!(
+            w <= 2,
+            "encoder sanity check failed for {factors:?} restart={restart}: mean={m:.2} worst={w} ref={:?} zune={:?}",
+            &reference[..16],
+            &zune[..16],
+        );
+        // 1. Full 64-coef buffered decode (also split across scratch + extra!).
+        let mut scratch = vec![0xA5; 6 * 1024];
+        let mut extra = vec![0x5A; 8 * 1024];
+        let mut sink = Collect {
+            width: s.width,
+            rows: 0,
+            luma: Vec::new(),
+        };
+        let mut decoder =
+            JpegDecoder::with_extra(&mut scratch, &mut extra, s.width as u32, s.height as u32)
+                .unwrap();
+        for chunk in file.chunks(1) {
+            decoder.feed(chunk, &mut sink).unwrap();
+        }
+        decoder.finish().unwrap();
+        let (mean, worst) = difference(&sink.luma, &zune);
+        assert!(
+            mean <= 0.4 && worst <= 2,
+            "SA full {factors:?} restart={restart}: mean={mean:.3} worst={worst}"
+        );
+        // 2. Partial-AC buffered decode (scratch holds ~6 coefs/block: keeps
+        //    refined 1..=5 AC band and skips 6..=63 AC refine cleanly).
+        let mut tight = vec![0xA5; FIXED_SCRATCH + 20 * s.width + 30 * 12];
+        let partial =
+            decode_in(&file, (s.width as u32, s.height as u32), &mut tight, |n| n).unwrap();
+        let (mean_p, _) = difference(&partial, &zune);
+        assert!(
+            mean_p <= 8.0,
+            "SA partial {factors:?} restart={restart}: mean={mean_p:.3}"
+        );
+    }
+}
+
+#[test]
+fn progressive_dc_only_streaming_and_buffered_modes() {
+    // 1. Large progressive cover (1600x1200, 30,000 blocks): exceeds 20 KB
+    //    scratch -> triggers StreamDc mode with bilinear upscale (200x150 ->
+    //    320x240) and with box downscale (200x150 -> 160x120).
+    let base_cover = encode(
+        1600,
+        1200,
+        77,
+        Settings {
+            color: true,
+            sampling: SamplingFactor::F_2_2,
+            quality: 80,
+            restart: None,
+            optimized: false,
+            progressive: false,
+        },
+    );
+    let cover = encode(
+        1600,
+        1200,
+        77,
+        Settings {
+            color: true,
+            sampling: SamplingFactor::F_2_2,
+            quality: 80,
+            restart: None,
+            optimized: false,
+            progressive: true,
+        },
+    );
+    let info = probe(&cover).unwrap();
+    assert_eq!(info.coding, 0xC2);
+    assert!(info.is_supported());
+    let (_, _, zune_full) = zune_luma(&base_cover);
+
+    // Upscale from 1/8 DC (200x150) to 320x240 inside standard 20 KB scratch.
+    let mut scratch = vec![0xA5; info.scratch_bytes(320, 240)];
+    let mut sink = Collect {
+        width: 320,
+        rows: 0,
+        luma: Vec::new(),
+    };
+    let mut decoder = JpegDecoder::new(&mut scratch, 320, 240).unwrap();
+    let mut fed = 0usize;
+    for chunk in cover.chunks(512) {
+        decoder.feed(chunk, &mut sink).unwrap();
+        fed += chunk.len();
+        if decoder.is_complete() {
+            break;
+        }
+    }
+    decoder.finish().unwrap();
+    assert_eq!(sink.rows, 240);
+    // StreamDc must finish right after the DC scan without reading trailing AC scans!
+    assert!(
+        fed < cover.len() / 2,
+        "StreamDc should stop early after DC scan ({fed} of {} bytes)",
+        cover.len()
+    );
+    let ref_320 = box_filter(&zune_full, 1600, 1200, 320, 240);
+    let (mean_up, _) = difference(&sink.luma, &ref_320);
+    assert!(mean_up <= 12.0, "StreamDc upscale mean diff {mean_up:.2}");
+
+    // Downscale from 1/8 DC (200x150) to 160x120 (box downscale path): must
+    // match baseline at 1/8 scale bit-for-bit!
+    let mut scratch_down = vec![0x5A; info.scratch_bytes(160, 120)];
+    let got_down = decode_in(&cover, (160, 120), &mut scratch_down, |n| n.min(777)).unwrap();
+    let base_down = decode(&base_cover, (160, 120)).unwrap();
+    assert_eq!(
+        got_down, base_down,
+        "StreamDc box downscale matches baseline 1/8"
+    );
+
+    // 2. DC-only progressive JPEG (valid SOF2 with ONLY a DC scan and EOI).
+    let mut s = spec(&[(2, 2), (1, 1), (1, 1)]);
+    s.width = 64;
+    s.height = 48;
+    let (dc_only, _) = write_progressive(
+        &s,
+        &[ProgScan {
+            members: &[0, 1, 2],
+            ss: 0,
+            se: 0,
+            ah: 0,
+            al: 0,
+        }],
+    );
+    let (_, _, zune_dc) = zune_luma(&dc_only);
+    let decoded_dc = decode(&dc_only, (64, 48)).unwrap();
+    let (mean_dc, worst_dc) = difference(&decoded_dc, &zune_dc);
+    assert!(
+        mean_dc <= 0.5 && worst_dc <= 2,
+        "DC-only SOF2: mean={mean_dc:.2} worst={worst_dc}"
+    );
+
+    // 3. Medium progressive JPEG (320x240): extra 16 KB scratch boosts
+    //    buffered AC coefficients and visibly reduces error vs tight scratch,
+    //    and works at every byte alignment (0..4) of scratch and extra.
+    let base_med = encode(320, 240, 88, PLAIN);
+    let med = encode(
+        320,
+        240,
+        88,
+        Settings {
+            progressive: true,
+            ..PLAIN
+        },
+    );
+    let (_, _, zune_med) = zune_luma(&base_med);
+    let info_med = probe(&med).unwrap();
+    let mut first_extra = Vec::new();
+    for align in 0..4usize {
+        let mut base_backing = vec![0xA5; info_med.scratch_bytes(320, 240) + 4];
+        let mut extra_backing = vec![0x5A; 16 * 1024 + 4];
+        let base_scratch = &mut base_backing[align..align + info_med.scratch_bytes(320, 240)];
+        let extra_scratch = &mut extra_backing[align..align + 16 * 1024];
+        let mut sink_extra = Collect {
+            width: 320,
+            rows: 0,
+            luma: Vec::new(),
+        };
+        let mut dec_extra = JpegDecoder::with_extra(base_scratch, extra_scratch, 320, 240).unwrap();
+        dec_extra.feed(&med, &mut sink_extra).unwrap();
+        dec_extra.finish().unwrap();
+        if align == 0 {
+            let (mean_extra, _) = difference(&sink_extra.luma, &zune_med);
+            assert!(
+                mean_extra <= 4.0,
+                "320x240 with 16KB extra scratch should decode sharply (mean={mean_extra:.2})"
+            );
+            first_extra = sink_extra.luma;
+        } else {
+            assert_eq!(sink_extra.luma, first_extra, "alignment {align} mismatch");
+        }
+    }
+}
+
+#[test]
+fn progressive_corrupt_and_truncated_files_fail_cleanly() {
+    let valid = encode(
+        32,
+        32,
+        99,
+        Settings {
+            progressive: true,
+            ..PLAIN
+        },
+    );
+    // Truncated before EOI fails with Truncated in buffered mode.
+    let cut = &valid[..valid.len() - 2];
+    let mut scratch = vec![0xA5; 32 * 1024];
+    assert_eq!(
+        decode_in(cut, (32, 32), &mut scratch, |n| n),
+        Err(JpegError::Truncated)
+    );
+
+    // EOI before any luma DC scan fails with Truncated.
+    let mut s = spec(&[(1, 1)]);
+    s.width = 16;
+    s.height = 16;
+    let (no_dc, _) = write_progressive(
+        &s,
+        &[ProgScan {
+            members: &[0],
+            ss: 1,
+            se: 63,
+            ah: 0,
+            al: 0,
+        }],
+    );
+    assert_eq!(
+        decode_in(&no_dc, (16, 16), &mut scratch, |n| n),
+        Err(JpegError::Truncated)
+    );
+
+    // Invalid SOS parameters in SOF2 fail with Corrupt.
+    let sos_at = (0..valid.len() - 1)
+        .find(|&i| valid[i] == 0xFF && valid[i + 1] == SOS)
+        .unwrap();
+    let sos_len = usize::from(u16::from_be_bytes([valid[sos_at + 2], valid[sos_at + 3]]));
+    let ss_pos = sos_at + 2 + sos_len - 3;
+    for (name, ss, se, approx) in [
+        ("mixed dc+ac", 0, 5, 0),
+        ("ss > se", 10, 5, 0),
+        ("ac multi-comp", 1, 5, 0),
+        ("bad ah/al gap", 0, 0, 0x31),
+    ] {
+        let mut bad = valid.clone();
+        bad[ss_pos] = ss;
+        bad[ss_pos + 1] = se;
+        bad[ss_pos + 2] = approx;
+        assert_eq!(
+            decode_in(&bad, (32, 32), &mut scratch, |n| n),
+            Err(JpegError::Corrupt),
+            "{name}"
+        );
+    }
 }

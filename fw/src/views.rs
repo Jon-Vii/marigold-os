@@ -11,7 +11,7 @@ use display::Rect;
 use heapless::String;
 use ui::{
     app_render::{self, UiRenderModel},
-    UiBook, UiCover, UiLibraryStatus, UiTocItem,
+    UiBook, UiLibraryStatus, UiTocItem,
 };
 
 const SHOW_INPUT_DEBUG: bool = false;
@@ -71,11 +71,10 @@ pub(crate) fn render_sd_reading_while(
 
 /// Whether `request`'s page can be drawn ahead of the press that will ask
 /// for it: a reading page of the loaded card book whose page is resident
-/// in the store, laid out as the request says, that [`render`] draws from
-/// RAM alone. A page with images, or set in the custom face from the card,
-/// draws inside an SD session and is left to its own render, as is any
-/// page while the input debug overlay (which draws per-press fields) is
-/// compiled in.
+/// in the store, laid out as the request says, with no images on it. Both
+/// built-in faces and SD-card custom faces can be staged (yielding on
+/// `BUTTON_PRESSES` between lines); pages with images stay with their own
+/// render, as does any page while the input debug overlay is compiled in.
 pub(crate) fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     let Some(index) = ReaderSource::from_book_id(request.book_id).sd_index() else {
         return false;
@@ -84,7 +83,7 @@ pub(crate) fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStor
         && request.view == AppView::Reading
         && sd_library.covers_global_page(usize::from(index), request.page)
         && reading_buffer_ready(request, sd_library)
-        && !reader_reads_card(request, sd_library)
+        && !reader_page_has_images(request, sd_library)
         && !ui::reading::page_has_images(
             sd_library,
             reader_layout::ReaderPagePlan::new(sd_library, request.page).page(),
@@ -100,7 +99,7 @@ pub(crate) fn reader_reads_card(request: RenderRequest, sd_library: &ReaderStore
 
 /// A reading page set in a custom face from the card's font pack. A face
 /// compiled into the firmware draws from flash, like the built-in ones.
-fn custom_face_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+pub(crate) fn custom_face_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     request.view == AppView::Reading
         && ReaderSource::from_book_id(request.book_id).is_sd()
         && request.font_family == FontFamily::Custom
@@ -125,11 +124,13 @@ pub(crate) fn reader_page_has_images(request: RenderRequest, sd_library: &Reader
 /// Draws a page that [`reader_reads_card`], inside the SD session `root`
 /// belongs to, streaming its images through `band`, a buffer idle while a
 /// page draws. False, drawing nothing, for any other render.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_reader_from_root(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
     root: &crate::sd_session::SdRoot<'_>,
     band: &mut [u8],
 ) -> bool {
@@ -139,7 +140,58 @@ pub(crate) fn render_reader_from_root(
 
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
-    draw_sd_reader_page_from_card(fb, request, sd_library, font_metrics, root, band);
+    draw_sd_reader_page_from_card(
+        fb,
+        request,
+        sd_library,
+        font_metrics,
+        font_bitmaps,
+        root,
+        band,
+    );
+    true
+}
+
+/// Draws a custom-font reading page (without images) inside an SD session,
+/// asking `go_on` before each line and stopping early when it says no. Used
+/// by `crate::next_page` to stage custom-font pages ahead of a Next press.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_custom_sd_reading_while(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    root: &crate::sd_session::SdRoot<'_>,
+    go_on: impl FnMut() -> bool,
+) -> bool {
+    if !custom_face_on_card(request, sd_library)
+        || sd_library.reader_status() != BookLoadStatus::Ready
+        || !reading_buffer_ready(request, sd_library)
+    {
+        return false;
+    }
+    fb.set_frame(app_render::fb_frame(request.orientation));
+    fb.clear(true);
+    let plan = reader_layout::ReaderPagePlan::new(sd_library, request.page);
+    let page_count = plan.page_count().max(1);
+    let outcome = crate::custom_font::draw_reading_page_body_while(
+        root,
+        fb,
+        sd_library,
+        font_metrics,
+        font_bitmaps,
+        plan.page(),
+        ui::reading::draw_image_placeholder,
+        go_on,
+    );
+    if outcome != crate::custom_font::DrawOutcome::Complete {
+        return false;
+    }
+    draw_reader_footer(fb, request, sd_library, page_count);
+    if SHOW_INPUT_DEBUG {
+        draw_input_sample(fb, request);
+    }
     true
 }
 
@@ -232,14 +284,7 @@ fn ui_model<'a>(
             title,
             author,
             progress_permille: book_progress_permille(request),
-            cover: sd_library
-                .selected_cover(request.book_id)
-                .map(|cover| UiCover {
-                    width: cover.width,
-                    height: cover.height,
-                    stride: cover.stride,
-                    bits: cover.bits,
-                }),
+            cover: None,
         },
         library_status: ui_library_status(sd_library.status),
         library_entries: &library_entries[..library_count],
@@ -249,7 +294,7 @@ fn ui_model<'a>(
         chapters_window_start: chapters_window_start as u16,
         chapters_total: chapters_total.min(u16::MAX as usize) as u16,
         chapter_title,
-        custom_font_name: sd_library.custom_font_name(),
+        custom_font_name: sd_library.custom_font_name_at(request.custom_font_index),
     }
 }
 
@@ -332,9 +377,12 @@ fn ui_library_status(status: LibraryScanStatus) -> UiLibraryStatus {
 /// Whether the store holds `request`'s page ready to draw; until it does, a
 /// reading render shows the bookplate.
 fn reading_buffer_ready(request: RenderRequest, sd_library: &ReaderStore) -> bool {
-    // A store paginated under different type settings is as unusable as an
-    // unloaded one; show the loading plate until the relayout lands.
-    let layout_current = sd_library.type_settings() == request.type_settings();
+    // A store paginated under different type settings (or a different custom
+    // font pack) is as unusable as an unloaded one; show the loading plate
+    // until the relayout lands.
+    let layout_current = sd_library.type_settings() == request.type_settings()
+        && (request.font_family != FontFamily::Custom
+            || sd_library.active_custom_font() == request.custom_font_index);
     // While the Chapters overview borrows the reading text buffer for the
     // on-disk TOC, page/block records still point at the old section but the
     // bytes underneath are TOC records -- drawing the body now paints garbage
@@ -385,11 +433,13 @@ fn draw_sd_reader_page(
 
 /// [`draw_sd_reader_page`] inside an SD session: the body in the custom
 /// face when it is the one chosen, and images from the book's packs.
+#[allow(clippy::too_many_arguments)]
 fn draw_sd_reader_page_from_card(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
     root: &crate::sd_session::SdRoot<'_>,
     band: &mut [u8],
 ) {
@@ -422,6 +472,7 @@ fn draw_sd_reader_page_from_card(
                             fb,
                             sd_library,
                             font_metrics,
+                            font_bitmaps,
                             page,
                             &mut *images,
                         )
