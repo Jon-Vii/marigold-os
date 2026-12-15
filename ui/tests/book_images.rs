@@ -524,15 +524,19 @@ fn a_first_pass_marks_images_the_probe_sorts_and_the_second_pass_shows() {
             "{name}"
         );
     }
-    // A progressive JPEG, the start of a JPEG behind a PNG's name, and
-    // damaged images keep their alt text, and are not probed again.
-    for name in [
-        "progressive.jpg",
-        "fake.png",
-        "broken.png",
-        "renamed.png",
-        "endless.png",
-    ] {
+    // Progressive JPEGs (SOF2) are now probed as supported and placed.
+    assert_eq!(
+        place(&images, "../images/progressive.jpg", false),
+        ImagePlacement::Shown {
+            slot: slots[9],
+            block: (64, 48),
+            inline: Some((64, 48)),
+            inline_marked: false,
+        }
+    );
+    // The start of a JPEG behind a PNG's name and damaged images keep their
+    // alt text, and are not probed again.
+    for name in ["fake.png", "broken.png", "renamed.png", "endless.png"] {
         assert_eq!(
             place(&images, &format!("../images/{name}"), true),
             ImagePlacement::Missing,

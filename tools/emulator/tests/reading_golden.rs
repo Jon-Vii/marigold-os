@@ -717,9 +717,9 @@ fn image_fixture(portrait: bool) -> FixtureBlocks {
 
 /// Draws a marker into the rect layout reserved, through the decoder and
 /// the draw the firmware uses: `PngDecoder` at exactly the rect's size
-/// (never fitted again), Floyd-Steinberg dithered to 1 bpp rows as the
-/// pack stores them, and those blitted into the frame a band at a time, as
-/// the firmware streams them from the pack through its band buffer.
+/// (never fitted again), dithered to 1 bpp rows as the pack stores them,
+/// and those blitted into the frame a band at a time, as the firmware
+/// streams them from the pack through its band buffer.
 fn draw_marker(fb: &mut Framebuffer, image: &ReaderImage<'_>) {
     use display::fb::ImageRows;
     use proto::image::dither::Ditherer;
