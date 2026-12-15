@@ -155,9 +155,10 @@ impl ReaderCacheScratch<'_> {
     /// runs in an SD session of its own, never inside a build session, so
     /// all of it is idle: no spine streams (the compressed scratch, the
     /// XHTML window, the name scratch and the inflater), and no package is
-    /// parsed (the container scratch, which holds the list). The tail, the
-    /// header and the OPF arena stay unused: an image is read by the offset
-    /// its index entry keeps, so no ZIP directory is opened.
+    /// parsed (the container scratch, which holds the list, and the OPF
+    /// arena, which widens progressive JPEG coefficient buffering). The tail
+    /// and the header stay unused: an image is read by the offset its index
+    /// entry keeps, so no ZIP directory is opened.
     pub(crate) fn image_parts(&mut self) -> (ImageScratch<'_>, &mut [u8]) {
         let (input, stage) = self.compressed.split_at_mut(READER_COMPRESSED_SCRATCH / 2);
         (
@@ -165,6 +166,7 @@ impl ReaderCacheScratch<'_> {
                 input,
                 stage,
                 window: &mut self.xhtml[..],
+                extra: &mut self.opf[..],
                 name: &mut self.name[..],
                 inflate: &mut self.zip_inflate,
             },

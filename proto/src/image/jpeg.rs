@@ -1,5 +1,4 @@
-//! Streaming baseline JPEG decoder: file bytes in, gray rows at a fitted
-//! size out.
+//! Streaming JPEG decoder: file bytes in, gray rows at a fitted size out.
 //!
 //! Like [`super::png`], the decoder takes the file in chunks of any size,
 //! borrows all of its working memory from the caller, and hands a
@@ -10,17 +9,33 @@
 //! # What it decodes
 //!
 //! Sequential Huffman-coded JPEG with 8-bit samples, baseline (SOF0) or
-//! extended (SOF1): gray, or three components (YCbCr) whose sampling
-//! factors are each 1 or 2 (4:4:4, 4:2:2, 4:2:0, 4:4:0, and odd mixes,
-//! luma sampled more coarsely than chroma included), in one interleaved
-//! scan or several, with or without restart intervals. APPn and COM
-//! segments are skipped unread, so EXIF orientation is ignored.
+//! extended (SOF1), and progressive Huffman-coded JPEG (SOF2): gray, or
+//! three components (YCbCr) whose sampling factors are each 1 or 2 (4:4:4,
+//! 4:2:2, 4:2:0, 4:4:0, and odd mixes, luma sampled more coarsely than
+//! chroma included), in one interleaved scan or several, with or without
+//! restart intervals. APPn and COM segments are skipped unread, so EXIF
+//! orientation is ignored.
+//!
+//! Progressive (SOF2) frames decode in two bounded-memory strategies:
+//!
+//! - **Buffered progressive**: when the luma block grid fits at least one
+//!   16-bit coefficient per block inside the available scratch (plus any
+//!   optional extra scratch from [`JpegDecoder::with_extra`]), the decoder
+//!   buffers as many zigzag coefficients per block (`1..=64`) as fit,
+//!   applies spectral selection and successive-approximation refinement
+//!   scans across the file, and renders at EOI. Small and medium images
+//!   decode with full or multi-band AC sharpness.
+//! - **Streaming DC-only**: for large progressive images (e.g. high-res
+//!   covers) whose block grid does not fit in scratch, the decoder streams
+//!   luma's first DC scan directly at 1/8 scale (box-downscaled or
+//!   bilinearly upscaled to `out_w × out_h`) and stops as soon as every
+//!   output row is emitted, without reading the trailing AC scans.
 //!
 //! Refused with [`JpegError::Unsupported`], before any row goes out:
-//! progressive, lossless, hierarchical and arithmetic-coded frames, 12-bit
-//! samples, four components (CMYK, YCCK), two, a sampling factor of 3 or
-//! 4, RGB (Adobe's APP14 with transform 0, or components named `R`, `G`,
-//! `B` without JFIF), and files that keep more than four Huffman tables at
+//! lossless, hierarchical and arithmetic-coded frames, 12-bit samples,
+//! four components (CMYK, YCCK), two, a sampling factor of 3 or 4, RGB
+//! (Adobe's APP14 with transform 0, or components named `R`, `G`, `B`
+//! without JFIF), and files that keep more than four Huffman tables at
 //! once (baseline allows four; extended allows eight, which no common
 //! encoder writes).
 //!
@@ -202,10 +217,10 @@ impl JpegInfo {
     /// `Ok` when [`JpegDecoder`] can decode the image, or the error a decode
     /// would stop with.
     pub fn check(&self) -> Result<(), JpegError> {
-        let sequential = self.coding == 0xC0 || self.coding == 0xC1;
+        let supported_coding = self.coding == 0xC0 || self.coding == 0xC1 || self.coding == 0xC2;
         let components = self.components == 1 || self.components == 3;
         // A height of zero waits for a DNL marker, which nothing writes.
-        if !sequential
+        if !supported_coding
             || self.precision != 8
             || !components
             || !self.factors_ok
@@ -707,6 +722,11 @@ struct TableState {
     high: u8,
 }
 
+/// Progressive AC refinement sub-states inside [`BlockState`].
+const REFINE_SYMBOL: u8 = 0;
+const REFINE_SKIP: u8 = 1;
+const REFINE_EOB: u8 = 2;
+
 /// A block's decode, part way: kept across calls so a block can stop at
 /// any byte of input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -717,6 +737,54 @@ struct BlockState {
     pending: Option<u8>,
     /// A non-zero AC coefficient was stored.
     ac: bool,
+    /// Sub-state for progressive AC refinement scans.
+    refine: u8,
+    /// Zero coefficients left to skip in [`REFINE_SKIP`].
+    refine_run: u8,
+    /// Sign (`+1`/`-1`) of the coefficient to place after skipping zeros, or
+    /// `0` for a 16-zero ZRL run.
+    refine_val: i8,
+}
+
+/// Progressive decoding strategy chosen once SOF2 arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProgMode {
+    /// Sequential baseline (SOF0) or extended (SOF1).
+    #[default]
+    None,
+    /// Large SOF2: stream luma's first DC scan directly at 1/8 scale.
+    StreamDc,
+    /// Smaller SOF2: buffer `kept` zigzag `i16` coefficients per luma block
+    /// across scans and render at EOI.
+    Buffered,
+}
+
+/// Progressive JPEG state (24 bytes).
+#[derive(Clone, Copy, Debug, Default)]
+struct Progressive {
+    mode: ProgMode,
+    /// Zigzag coefficients stored per luma block (`1..=64`) in [`ProgMode::Buffered`].
+    kept: u8,
+    /// Whether luma's first DC scan (`Ss == 0, Ah == 0`) has been decoded.
+    dc_seen: bool,
+    /// Current scan's spectral selection and successive approximation.
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+    /// In [`ProgMode::StreamDc`], true when the 1/8 DC grid is smaller than
+    /// `out_w × out_h` along at least one axis and uses bilinear resampling.
+    dc_bilinear: bool,
+    /// Remaining EOBRUN blocks in the current progressive AC scan.
+    eobrun: u16,
+    /// Luma block grid (`luma_w.div_ceil(8)` × `luma_h.div_ceil(8)`).
+    luma_bx: u16,
+    luma_by: u16,
+    /// Next DC source row fed to the vertical bilinear resampler.
+    dc_y: u16,
+    /// Number of luma blocks stored in Region A; blocks at or past this live
+    /// in `extra`.
+    cap_a: u32,
 }
 
 /// The scan being decoded.
@@ -724,16 +792,16 @@ struct BlockState {
 struct Scan {
     /// Per scan component: its DC and AC table slots.
     tables: [[u8; 2]; 3],
-    preds: [i32; 3],
+    preds: [i16; 3],
     /// Each block of an MCU: its scan component (bits 0 and 1), column
     /// (bit 2) and row (bit 3) in the MCU, and [`UNIT_LUMA`].
     units: [u8; MAX_UNITS],
     unit_count: u8,
     unit: u8,
-    mcus_x: u32,
-    mcus_y: u32,
-    mcu_x: u32,
-    mcu_y: u32,
+    mcus_x: u16,
+    mcus_y: u16,
+    mcu_x: u16,
+    mcu_y: u16,
     /// MCUs left before the next restart marker, and that marker's number.
     restart_left: u16,
     next_restart: u8,
@@ -861,20 +929,30 @@ impl Bits<'_> {
     /// None until more input arrives.
     #[inline(always)]
     fn receive(&mut self, size: u32) -> Option<i32> {
-        if self.state.have < size {
-            self.refill();
-            if self.state.have < size {
-                return None;
-            }
-        }
-        let raw = (self.state.acc >> (32 - size)) as i32;
-        self.consume(size);
+        let raw = self.receive_raw(size)? as i32;
         // Values whose top bit is clear are negative.
         Some(if raw < 1 << (size - 1) {
             raw - (1 << size) + 1
         } else {
             raw
         })
+    }
+
+    /// Reads `size` (0 to 16) unsigned bits, or None until more input arrives.
+    #[inline(always)]
+    fn receive_raw(&mut self, size: u32) -> Option<u32> {
+        if size == 0 {
+            return Some(0);
+        }
+        if self.state.have < size {
+            self.refill();
+            if self.state.have < size {
+                return None;
+            }
+        }
+        let raw = self.state.acc >> (32 - size);
+        self.consume(size);
+        Some(raw)
     }
 
     /// Drops what is left of the current byte's bits, as at the end of a
@@ -986,7 +1064,7 @@ fn decode_block(
     dc: &Huffman<'_>,
     ac: &Huffman<'_>,
     mut block: Option<&mut [i32; 64]>,
-    pred: &mut i32,
+    pred: &mut i16,
     state: &mut BlockState,
 ) -> Result<bool, JpegError> {
     while state.coef < 64 {
@@ -1010,7 +1088,7 @@ fn decode_block(
             state.pending = None;
             if k == 0 {
                 if let Some(block) = block.as_deref_mut() {
-                    block[0] = i32::from(*pred as i16);
+                    block[0] = i32::from(*pred);
                 }
                 state.coef = 1;
             } else if run == 15 {
@@ -1029,9 +1107,9 @@ fn decode_block(
         state.pending = None;
         if k == 0 {
             // A DC value is stored as a 16-bit coefficient, as in libjpeg.
-            *pred = pred.wrapping_add(value);
+            *pred = pred.wrapping_add(value as i16);
             if let Some(block) = block.as_deref_mut() {
-                block[0] = i32::from(*pred as i16);
+                block[0] = i32::from(*pred);
             }
             state.coef = 1;
         } else {
@@ -1047,6 +1125,350 @@ fn decode_block(
         }
     }
     Ok(true)
+}
+
+/// Converts a dequantized DC coefficient into an 8-bit luma pixel, matching
+/// [`idct::transform`]'s flat-block formula (`(dc * quant[0] + 4) >> 3 + 128`).
+#[inline(always)]
+fn dc_to_pixel(dc: i16, quant0: u16) -> u8 {
+    let dequant = i32::from(dc).wrapping_mul(i32::from(quant0));
+    ((dequant.wrapping_add(4) >> 3).wrapping_add(128)).clamp(0, 255) as u8
+}
+
+/// Decodes one block in a progressive DC first scan (`Ss = 0, Se = 0, Ah = 0`).
+/// Returns `Ok(Some(dc))` when complete, `Ok(None)` if input ran out.
+#[inline(always)]
+fn decode_dc_first(
+    bits: &mut Bits<'_>,
+    dc: &Huffman<'_>,
+    pred: &mut i16,
+    al: u8,
+    state: &mut BlockState,
+) -> Result<Option<i16>, JpegError> {
+    let symbol = match state.pending {
+        Some(symbol) => symbol,
+        None => match bits.decode(dc)? {
+            Some(symbol) => symbol,
+            None => return Ok(None),
+        },
+    };
+    let size = u32::from(symbol);
+    let value = if size == 0 {
+        state.pending = None;
+        0
+    } else {
+        let Some(v) = bits.receive(size) else {
+            state.pending = Some(symbol);
+            return Ok(None);
+        };
+        state.pending = None;
+        v
+    };
+    *pred = pred.wrapping_add(value as i16);
+    Ok(Some(pred.wrapping_shl(u32::from(al))))
+}
+
+/// Decodes one block in a progressive AC first scan (`Ss >= 1, Ah = 0`).
+/// Stores zigzag coefficients `ss..=se` that fall within `coefs.len()`.
+#[inline(never)]
+fn decode_ac_first(
+    bits: &mut Bits<'_>,
+    ac: &Huffman<'_>,
+    coefs: &mut [i16],
+    se: u8,
+    al: u8,
+    eobrun: &mut u16,
+    state: &mut BlockState,
+) -> Result<bool, JpegError> {
+    while state.coef <= se {
+        let symbol = match state.pending {
+            Some(symbol) => symbol,
+            None => match bits.decode(ac)? {
+                Some(symbol) => symbol,
+                None => return Ok(false),
+            },
+        };
+        let (run, size) = (symbol >> 4, u32::from(symbol & 15));
+        if size == 0 {
+            if run == 15 {
+                state.pending = None;
+                state.coef = state.coef.saturating_add(16);
+            } else {
+                let extra = if run == 0 {
+                    0
+                } else {
+                    match bits.receive_raw(u32::from(run)) {
+                        Some(extra) => extra,
+                        None => {
+                            state.pending = Some(symbol);
+                            return Ok(false);
+                        }
+                    }
+                };
+                state.pending = None;
+                *eobrun = ((1u16 << run) + extra as u16).saturating_sub(1);
+                state.coef = se + 1;
+                break;
+            }
+            continue;
+        }
+        let Some(value) = bits.receive(size) else {
+            state.pending = Some(symbol);
+            return Ok(false);
+        };
+        state.pending = None;
+        let at = state.coef.saturating_add(run);
+        if at > se {
+            return Err(JpegError::Corrupt);
+        }
+        if let Some(slot) = coefs.get_mut(usize::from(at)) {
+            *slot = (value as i16).wrapping_shl(u32::from(al));
+        }
+        state.coef = at + 1;
+    }
+    Ok(true)
+}
+
+/// Refines one already-nonzero AC coefficient by 1 bit at bit position `al`.
+#[inline(always)]
+fn refine_nonzero(bits: &mut Bits<'_>, slot: &mut i16, p1: i16, m1: i16) -> Option<()> {
+    let bit = bits.receive_raw(1)?;
+    if bit != 0 {
+        if *slot > 0 {
+            *slot = slot.wrapping_add(p1);
+        } else {
+            *slot = slot.wrapping_add(m1);
+        }
+    }
+    Some(())
+}
+
+/// Decodes one block in a progressive AC refinement scan (`Ss >= 1, Ah > 0`).
+/// Caller guarantees `usize::from(se) < coefs.len()`.
+#[inline(never)]
+fn decode_ac_refine(
+    bits: &mut Bits<'_>,
+    ac: &Huffman<'_>,
+    coefs: &mut [i16],
+    se: u8,
+    al: u8,
+    eobrun: &mut u16,
+    state: &mut BlockState,
+) -> Result<bool, JpegError> {
+    let p1 = 1i16.wrapping_shl(u32::from(al));
+    let m1 = (-1i16).wrapping_shl(u32::from(al));
+    while state.coef <= se {
+        match state.refine {
+            REFINE_SYMBOL => {
+                if *eobrun > 0 {
+                    state.refine = REFINE_EOB;
+                    continue;
+                }
+                let symbol = match state.pending {
+                    Some(symbol) => symbol,
+                    None => match bits.decode(ac)? {
+                        Some(symbol) => symbol,
+                        None => return Ok(false),
+                    },
+                };
+                let (run, size) = (symbol >> 4, u32::from(symbol & 15));
+                if size == 1 {
+                    let Some(bit) = bits.receive_raw(1) else {
+                        state.pending = Some(symbol);
+                        return Ok(false);
+                    };
+                    state.pending = None;
+                    state.refine_run = run;
+                    state.refine_val = if bit != 0 { 1 } else { -1 };
+                    state.refine = REFINE_SKIP;
+                } else if size == 0 {
+                    if run == 15 {
+                        state.pending = None;
+                        state.refine_run = 15;
+                        state.refine_val = 0;
+                        state.refine = REFINE_SKIP;
+                    } else {
+                        let extra = if run == 0 {
+                            0
+                        } else {
+                            match bits.receive_raw(u32::from(run)) {
+                                Some(extra) => extra,
+                                None => {
+                                    state.pending = Some(symbol);
+                                    return Ok(false);
+                                }
+                            }
+                        };
+                        state.pending = None;
+                        *eobrun = (1u16 << run) + extra as u16;
+                        state.refine = REFINE_EOB;
+                    }
+                } else {
+                    return Err(JpegError::Corrupt);
+                }
+            }
+            REFINE_SKIP => {
+                let k = usize::from(state.coef);
+                let slot = coefs.get_mut(k).ok_or(JpegError::Corrupt)?;
+                if *slot != 0 {
+                    if refine_nonzero(bits, slot, p1, m1).is_none() {
+                        return Ok(false);
+                    }
+                    state.coef += 1;
+                } else if state.refine_run > 0 {
+                    state.refine_run -= 1;
+                    state.coef += 1;
+                } else {
+                    if state.refine_val != 0 {
+                        *slot = if state.refine_val > 0 { p1 } else { m1 };
+                    }
+                    state.coef += 1;
+                    state.refine = REFINE_SYMBOL;
+                }
+            }
+            _ => {
+                let k = usize::from(state.coef);
+                let slot = coefs.get_mut(k).ok_or(JpegError::Corrupt)?;
+                if *slot != 0 && refine_nonzero(bits, slot, p1, m1).is_none() {
+                    return Ok(false);
+                }
+                state.coef += 1;
+            }
+        }
+    }
+    if state.refine == REFINE_EOB {
+        *eobrun = eobrun.saturating_sub(1);
+    }
+    Ok(true)
+}
+
+/// Bilinearly resamples `src` (length `>= 1`) into `dst` (length `>= 1`) along
+/// a row without divisions in the inner loop.
+fn bilinear_row(src: &[u8], dst: &mut [u8]) {
+    let src_w = src.len();
+    let dst_w = dst.len();
+    if src_w == 0 || dst_w == 0 {
+        return;
+    }
+    if src_w == 1 {
+        dst.fill(src[0]);
+        return;
+    }
+    if src_w == dst_w {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let step = if dst_w > 1 {
+        (((src_w as u64 - 1) << 16) / (dst_w as u64 - 1)) as u32
+    } else {
+        0
+    };
+    let mut pos = 0u32;
+    for slot in dst.iter_mut() {
+        let ix = ((pos >> 16) as usize).min(src_w - 1);
+        let ix1 = (ix + 1).min(src_w - 1);
+        let fx = (pos >> 8) & 0xFF;
+        let a = u32::from(src[ix]);
+        let b = u32::from(src[ix1]);
+        *slot = ((a * (256 - fx) + b * fx + 128) >> 8) as u8;
+        pos = pos.saturating_add(step);
+    }
+}
+
+/// Emits every output row ready once horizontally-resampled source row `sy`
+/// (`0..src_h`) has arrived in `curr_row` (with `sy - 1` in `prev_row` for
+/// `sy > 0`), then saves `curr_row` into `prev_row`.
+#[allow(clippy::too_many_arguments)]
+fn bilinear_vertical_step(
+    sy: u32,
+    src_h: u32,
+    out_h: u32,
+    out_y: &mut u16,
+    prev_row: &mut [u8],
+    curr_row: &[u8],
+    out_row: &mut [u8],
+    sink: &mut dyn LumaSink,
+) -> Result<(), JpegError> {
+    if src_h == 1 {
+        while u32::from(*out_y) < out_h {
+            sink.row(u32::from(*out_y), curr_row)
+                .map_err(JpegError::Sink)?;
+            *out_y += 1;
+        }
+        return Ok(());
+    }
+    let step = if out_h > 1 {
+        (((u64::from(src_h) - 1) << 16) / (u64::from(out_h) - 1)) as u32
+    } else {
+        0
+    };
+    let max_fp = u64::from(src_h - 1) << 16;
+    while u32::from(*out_y) < out_h {
+        let y_fp = (u64::from(*out_y) * u64::from(step)).min(max_fp);
+        let iy = (y_fp >> 16) as u32;
+        let fy = ((y_fp >> 8) & 0xFF) as u32;
+        if iy == sy && fy == 0 {
+            sink.row(u32::from(*out_y), curr_row)
+                .map_err(JpegError::Sink)?;
+            *out_y += 1;
+        } else if sy > 0 && iy + 1 == sy {
+            for ((slot, &a), &b) in out_row.iter_mut().zip(prev_row.iter()).zip(curr_row.iter()) {
+                *slot = ((u32::from(a) * (256 - fy) + u32::from(b) * fy + 128) >> 8) as u8;
+            }
+            sink.row(u32::from(*out_y), out_row)
+                .map_err(JpegError::Sink)?;
+            *out_y += 1;
+        } else if sy + 1 >= src_h {
+            sink.row(u32::from(*out_y), curr_row)
+                .map_err(JpegError::Sink)?;
+            *out_y += 1;
+        } else {
+            break;
+        }
+    }
+    prev_row.copy_from_slice(curr_row);
+    Ok(())
+}
+
+/// Returns block `block_idx`'s buffered zigzag coefficients (`kept` entries)
+/// from Region A (`coef_a`) or Region B (`extra`).
+#[inline(always)]
+fn block_coefs_mut<'b>(
+    coef_a: &'b mut [u8],
+    extra: &'b mut [u8],
+    cap_a: u32,
+    kept: usize,
+    block_idx: u32,
+) -> Option<&'b mut [i16]> {
+    if block_idx < cap_a {
+        let at = block_idx as usize * kept * 2;
+        let bytes = coef_a.get_mut(at..at + kept * 2)?;
+        bytemuck::try_cast_slice_mut(bytes).ok()
+    } else {
+        let idx_b = (block_idx - cap_a) as usize;
+        let (_, aligned, _) = bytemuck::pod_align_to_mut::<u8, i16>(extra);
+        aligned.get_mut(idx_b * kept..(idx_b + 1) * kept)
+    }
+}
+
+/// Read-only view of block `block_idx`'s buffered zigzag coefficients.
+#[inline(always)]
+fn block_coefs<'b>(
+    coef_a: &'b [u8],
+    extra: &'b [u8],
+    cap_a: u32,
+    kept: usize,
+    block_idx: u32,
+) -> Option<&'b [i16]> {
+    if block_idx < cap_a {
+        let at = block_idx as usize * kept * 2;
+        let bytes = coef_a.get(at..at + kept * 2)?;
+        bytemuck::try_cast_slice(bytes).ok()
+    } else {
+        let idx_b = (block_idx - cap_a) as usize;
+        let (_, aligned, _) = bytemuck::pod_align_to::<u8, i16>(extra);
+        aligned.get(idx_b * kept..(idx_b + 1) * kept)
+    }
 }
 
 /// The box filter's place along a row of MCUs: the span of scaled columns
@@ -1071,22 +1493,25 @@ impl Columns {
     }
 }
 
-/// Decodes one baseline or extended sequential JPEG, fed in chunks of any
-/// size, to `out_w × out_h` gray rows.
+/// Decodes one baseline (SOF0), extended sequential (SOF1), or progressive
+/// (SOF2) JPEG, fed in chunks of any size, to `out_w × out_h` gray rows.
 ///
 /// Feed the file from its first byte with [`JpegDecoder::feed`], then call
 /// [`JpegDecoder::finish`]. Rows reach the sink as soon as their source
-/// rows are in. The first error ends the decode, and every later call
-/// returns it again.
+/// rows are in (or at EOI for coefficient-buffered progressive frames). The
+/// first error ends the decode, and every later call returns it again.
 pub struct JpegDecoder<'a> {
     scratch: &'a mut [u8],
-    /// Where the 4-aligned layout starts in `scratch`.
-    base: usize,
+    /// Optional extra scratch (e.g. idle `EPUB_OPF` on firmware) used to widen
+    /// buffered progressive coefficient storage at zero static RAM cost.
+    extra: &'a mut [u8],
+    /// Where the 4-aligned layout starts in `scratch` (0..=3).
+    base: u8,
     out_w: u32,
     out_h: u32,
     failed: Option<JpegError>,
     head: Head,
-    /// A scan without luma is being passed over.
+    /// A scan without luma (or an unneeded progressive scan) is being passed over.
     skipping: bool,
     /// Bit per quantization table id: defined.
     quant_defined: u8,
@@ -1101,28 +1526,28 @@ pub struct JpegDecoder<'a> {
     started: bool,
     /// Luma's scan has begun.
     luma_seen: bool,
-    /// Scaled pixels per block side, and its log2.
+    /// Scaled pixels per block side (1, 2, 4 or 8).
     side: u8,
-    shift: u8,
-    scaled_w: u32,
-    scaled_h: u32,
+    scaled_w: u16,
+    scaled_h: u16,
     scan: Scan,
     bits: BitState,
+    prog: Progressive,
     /// Scaled columns per output column, fresh for every row of MCUs.
     col_spans: Spans,
     cols: Columns,
     /// The first scaled column of the next MCU.
-    next_col: u32,
+    next_col: u16,
     /// [`reciprocal`] of a short and a long span of columns.
     col_inverse: [u32; 2],
     /// Scaled rows per output row, advanced once per output row.
     rows: Spans,
     row_inverse: [u32; 2],
-    band_rows: u32,
-    band_left: u32,
+    band_rows: u16,
+    band_left: u16,
     /// Scaled rows already filtered down.
-    next_row: u32,
-    out_y: u32,
+    next_row: u16,
+    out_y: u16,
     /// Blocks decoded, so tests can bound the work.
     #[cfg(test)]
     blocks: u64,
@@ -1135,12 +1560,24 @@ impl<'a> JpegDecoder<'a> {
     /// everything the decoder reads is written or cleared first, so the
     /// scratch may hold anything.
     pub fn new(scratch: &'a mut [u8], out_w: u32, out_h: u32) -> Result<Self, JpegError> {
+        Self::with_extra(scratch, &mut [], out_w, out_h)
+    }
+
+    /// Like [`JpegDecoder::new`], lending an extra idle scratch slice for
+    /// progressive JPEG coefficient buffering (ignored for sequential JPEGs).
+    pub fn with_extra(
+        scratch: &'a mut [u8],
+        extra: &'a mut [u8],
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<Self, JpegError> {
         if out_w == 0 || out_h == 0 {
             return Err(JpegError::BadOutputSize);
         }
-        let base = bytemuck::pod_align_to::<u8, u32>(scratch).0.len();
+        let base = bytemuck::pod_align_to::<u8, u32>(scratch).0.len() as u8;
         Ok(Self {
             scratch,
+            extra,
             base,
             out_w,
             out_h,
@@ -1155,11 +1592,11 @@ impl<'a> JpegDecoder<'a> {
             started: false,
             luma_seen: false,
             side: 8,
-            shift: 3,
             scaled_w: 0,
             scaled_h: 0,
             scan: Scan::default(),
             bits: BitState::default(),
+            prog: Progressive::default(),
             col_spans: Spans::new(1, 1),
             cols: Columns::start(Spans::new(1, 1)),
             next_col: 0,
@@ -1173,6 +1610,21 @@ impl<'a> JpegDecoder<'a> {
             #[cfg(test)]
             blocks: 0,
         })
+    }
+
+    #[inline(always)]
+    fn base(&self) -> usize {
+        usize::from(self.base)
+    }
+
+    #[inline(always)]
+    fn coef_start(&self) -> usize {
+        // `self.base()` is 4-aligned in memory, and `SLOTS_AT`,
+        // `SLOTS * SLOT_BYTES`, and `4 * out_w` are all multiples of 4, so
+        // this offset is already 4-aligned (and 2-aligned) in memory even when
+        // `self.scratch` starts at an odd address.
+        let render_region = (SLOTS * SLOT_BYTES).max(4 * self.out_w as usize);
+        self.base() + SLOTS_AT + render_region
     }
 
     /// The image's frame header, once it has been fed.
@@ -1211,7 +1663,7 @@ impl<'a> JpegDecoder<'a> {
     /// Whether every output row has gone to the sink. Once it has, the rest
     /// of the file need not be read: feeding it does nothing.
     pub fn is_complete(&self) -> bool {
-        self.started && self.out_y >= self.out_h
+        self.started && u32::from(self.out_y) >= self.out_h
     }
 
     fn take(&mut self, mut bytes: &[u8], sink: &mut dyn LumaSink) -> Result<(), JpegError> {
@@ -1233,6 +1685,15 @@ impl<'a> JpegDecoder<'a> {
                     used
                 }
             };
+            if self.head.mark == Mark::End
+                && self.prog.mode == ProgMode::Buffered
+                && !self.is_complete()
+            {
+                if !self.prog.dc_seen {
+                    return Err(JpegError::Truncated);
+                }
+                self.render_buffered(sink)?;
+            }
             if self.is_complete() {
                 // Nothing after the last row is read.
                 self.head.mark = Mark::End;
@@ -1264,7 +1725,7 @@ impl<'a> JpegDecoder<'a> {
 
     /// A DQT or DHT body begins: its tables need their part of the scratch.
     fn start_tables(&mut self) -> Result<(), JpegError> {
-        if self.scratch.len() < self.base + SUMS_AT {
+        if self.scratch.len() < self.base() + SUMS_AT {
             return Err(JpegError::ScratchTooSmall);
         }
         self.table = TableState::default();
@@ -1323,7 +1784,7 @@ impl<'a> JpegDecoder<'a> {
             (index, u16::from(byte))
         };
         let natural = usize::from(ZIGZAG.get(entry).copied().unwrap_or(0));
-        let at = self.base + QUANT_AT + 2 * (64 * usize::from(table.target) + natural);
+        let at = usize::from(self.base) + QUANT_AT + 2 * (64 * usize::from(table.target) + natural);
         if let Some(slot) = self.scratch.get_mut(at..at + 2) {
             slot.copy_from_slice(&value.to_ne_bytes());
         }
@@ -1365,7 +1826,7 @@ impl<'a> JpegDecoder<'a> {
         let table = &mut self.table;
         let index = usize::from(table.at - 1);
         table.at += 1;
-        let at = self.base + SLOTS_AT + usize::from(table.target) * SLOT_BYTES;
+        let at = usize::from(self.base) + SLOTS_AT + usize::from(table.target) * SLOT_BYTES;
         let slot = self
             .scratch
             .get_mut(at..at + SLOT_BYTES)
@@ -1403,31 +1864,137 @@ impl<'a> JpegDecoder<'a> {
             return Err(JpegError::ScratchTooSmall);
         }
         let side = info.block_side(self.out_w, self.out_h);
+        if info.coding == 0xC2 {
+            self.start_progressive_frame(info, side)?;
+            self.started = true;
+            return Ok(());
+        }
         self.side = side as u8;
-        self.shift = side.trailing_zeros() as u8;
-        self.scaled_w = scaled(info.width, side);
-        self.scaled_h = scaled(info.height, side);
+        let scaled_w = scaled(info.width, side);
+        let scaled_h = scaled(info.height, side);
+        self.scaled_w = scaled_w as u16;
+        self.scaled_h = scaled_h as u16;
         let rows = side * info.group_blocks();
-        let end = self.base + SUMS_AT + ((4 + rows) * self.out_w) as usize;
+        let end = self.base() + SUMS_AT + ((4 + rows) * self.out_w) as usize;
         self.scratch
-            .get_mut(self.base + BLOCK_AT..end)
+            .get_mut(self.base() + BLOCK_AT..end)
             .ok_or(JpegError::ScratchTooSmall)?
             .fill(0);
-        self.col_spans = Spans::new(self.scaled_w, self.out_w);
-        self.cols = Columns::start(self.col_spans);
-        self.rows = Spans::new(self.scaled_h, self.out_h);
-        // The only divisions of the decode, four per image.
-        let (cols, rows) = (self.col_spans.short, self.rows.short);
-        self.col_inverse = [reciprocal(cols), reciprocal(cols + 1)];
-        self.row_inverse = [reciprocal(rows), reciprocal(rows + 1)];
-        self.band_rows = self.rows.next_len();
-        self.band_left = self.band_rows;
+        self.init_box_filter(scaled_w, scaled_h);
         self.started = true;
         Ok(())
     }
 
+    fn init_box_filter(&mut self, scaled_w: u32, scaled_h: u32) {
+        self.col_spans = Spans::new(scaled_w, self.out_w);
+        self.cols = Columns::start(self.col_spans);
+        self.rows = Spans::new(scaled_h, self.out_h);
+        // The only divisions of the decode, four per image.
+        let (cols, rows) = (self.col_spans.short, self.rows.short);
+        self.col_inverse = [reciprocal(cols), reciprocal(cols + 1)];
+        self.row_inverse = [reciprocal(rows), reciprocal(rows + 1)];
+        self.band_rows = self.rows.next_len() as u16;
+        self.band_left = self.band_rows;
+    }
+
+    /// Configures a progressive (SOF2) frame: chooses [`ProgMode::Buffered`]
+    /// when the luma block grid fits at least 1 `i16` coefficient per block in
+    /// scratch + extra, otherwise falls back to [`ProgMode::StreamDc`].
+    fn start_progressive_frame(&mut self, info: JpegInfo, side: u32) -> Result<(), JpegError> {
+        let (max_x, max_y) = (u32::from(info.max.0), u32::from(info.max.1));
+        let (luma_x, luma_y) = (u32::from(info.luma.0), u32::from(info.luma.1));
+        let luma_w = (info.width * luma_x).div_ceil(max_x);
+        let luma_h = (info.height * luma_y).div_ceil(max_y);
+        let luma_bx = luma_w.div_ceil(8);
+        let luma_by = luma_h.div_ceil(8);
+        let total_blocks = u64::from(luma_bx) * u64::from(luma_by);
+
+        let coef_start = self.coef_start();
+        let avail_a = self.scratch.len().saturating_sub(coef_start);
+        let avail_b = bytemuck::pod_align_to::<u8, i16>(self.extra).1.len() * 2;
+        let max_k = if side == 1 { 1 } else { 64 };
+        let mut kept = ((u64::try_from(avail_a + avail_b).unwrap_or(0) / 2) / total_blocks.max(1))
+            .min(max_k) as usize;
+        while kept > 0 {
+            let bytes = 2 * kept;
+            let cap = (avail_a / bytes) as u64 + (avail_b / bytes) as u64;
+            if cap >= total_blocks {
+                break;
+            }
+            kept -= 1;
+        }
+        if kept == 2 {
+            // Zigzag index 1 alone is horizontal-only AC; prefer symmetric DC.
+            kept = 1;
+        }
+
+        if kept > 0 && luma_bx <= u32::from(u16::MAX) && luma_by <= u32::from(u16::MAX) {
+            let bytes = 2 * kept;
+            let cap_a = (avail_a / bytes) as u32;
+            let used_a = (total_blocks.min(u64::from(cap_a)) as usize) * bytes;
+            let rem_b = total_blocks.saturating_sub(u64::from(cap_a)) as usize;
+            if let Some(region) = self.scratch.get_mut(coef_start..coef_start + used_a) {
+                region.fill(0);
+            }
+            if rem_b > 0 {
+                let (_, aligned, _) = bytemuck::pod_align_to_mut::<u8, i16>(self.extra);
+                if let Some(region) = aligned.get_mut(..rem_b * kept) {
+                    region.fill(0);
+                }
+            }
+            let effective_side = if kept == 1 { 1 } else { side };
+            let scaled_w = scaled(info.width, effective_side);
+            let scaled_h = scaled(info.height, effective_side);
+            self.side = effective_side as u8;
+            self.scaled_w = scaled_w as u16;
+            self.scaled_h = scaled_h as u16;
+            self.prog = Progressive {
+                mode: ProgMode::Buffered,
+                kept: kept as u8,
+                luma_bx: luma_bx as u16,
+                luma_by: luma_by as u16,
+                cap_a,
+                ..Progressive::default()
+            };
+            if scaled_w >= self.out_w && scaled_h >= self.out_h {
+                self.init_box_filter(scaled_w, scaled_h);
+            }
+            return Ok(());
+        }
+
+        // Streaming DC-only progressive fallback (1/8 scale in one pass).
+        self.side = 1;
+        let dc_w = scaled(info.width, 1);
+        let dc_h = scaled(info.height, 1);
+        let dc_bilinear = dc_w < self.out_w || dc_h < self.out_h;
+        let rows = info.group_blocks();
+        let end = self.base() + SUMS_AT + ((4 + rows) * self.out_w) as usize;
+        self.scratch
+            .get_mut(self.base() + BLOCK_AT..end)
+            .ok_or(JpegError::ScratchTooSmall)?
+            .fill(0);
+        self.scaled_w = dc_w as u16;
+        self.scaled_h = dc_h as u16;
+        if !dc_bilinear {
+            self.init_box_filter(dc_w, dc_h);
+        } else if u32::from(luma_bx as u16) >= self.out_w {
+            self.col_spans = Spans::new(dc_w, self.out_w);
+            self.cols = Columns::start(self.col_spans);
+            let cols = self.col_spans.short;
+            self.col_inverse = [reciprocal(cols), reciprocal(cols + 1)];
+        }
+        self.prog = Progressive {
+            mode: ProgMode::StreamDc,
+            dc_bilinear,
+            luma_bx: luma_bx as u16,
+            luma_by: luma_by as u16,
+            ..Progressive::default()
+        };
+        Ok(())
+    }
+
     /// A scan header is in: sets up its MCUs, or passes over a scan
-    /// without luma.
+    /// without luma (or an unneeded progressive scan).
     fn start_scan(&mut self) -> Result<(), JpegError> {
         let (Some(frame), Some(info)) = (self.head.frame, self.head.info()) else {
             return Err(JpegError::Corrupt);
@@ -1440,13 +2007,31 @@ impl<'a> JpegDecoder<'a> {
         if count == 0 || count > components || usize::from(self.head.len) != 4 + 2 * count {
             return Err(JpegError::Corrupt);
         }
+        let ss = held[1 + 2 * count];
+        let se = held[2 + 2 * count];
+        let approx = held[3 + 2 * count];
+        let (ah, al) = (approx >> 4, approx & 15);
+        let progressive = self.prog.mode != ProgMode::None;
+        if progressive
+            && (ss > 63
+                || se > 63
+                || ss > se
+                || (ss == 0) != (se == 0)
+                || (ss > 0 && count != 1)
+                || ah > 13
+                || al > 13
+                || (ah != 0 && ah != al + 1))
+        {
+            return Err(JpegError::Corrupt);
+        }
         self.bits = BitState::default();
         let mut scan = Scan::default();
         let mut members = [0usize; 3];
+        let mut raw_tables = [0u8; 3];
         let mut luma = false;
         for index in 0..count {
             let id = held[1 + 2 * index];
-            let tables = held[2 + 2 * index];
+            raw_tables[index] = held[2 + 2 * index];
             let component = frame.ids[..components]
                 .iter()
                 .position(|&known| known == id)
@@ -1456,16 +2041,76 @@ impl<'a> JpegDecoder<'a> {
             }
             members[index] = component;
             luma |= component == 0;
-            scan.tables[index] = [self.slot(tables >> 4, 0)?, self.slot(tables & 15, 4)?];
+            if !progressive {
+                let tables = raw_tables[index];
+                scan.tables[index] = [self.slot(tables >> 4, 0)?, self.slot(tables & 15, 4)?];
+            }
         }
         if !luma {
             self.skipping = true;
             return Ok(());
         }
-        if self.luma_seen || self.quant_defined & (1 << frame.luma_table) == 0 {
+        if self.quant_defined & (1 << frame.luma_table) == 0 {
             return Err(JpegError::Corrupt);
         }
-        self.luma_seen = true;
+        if progressive {
+            let skip = match self.prog.mode {
+                ProgMode::StreamDc => {
+                    if ss != 0 || ah != 0 {
+                        true
+                    } else if self.luma_seen {
+                        return Err(JpegError::Corrupt);
+                    } else {
+                        false
+                    }
+                }
+                ProgMode::Buffered => {
+                    if ss == 0 {
+                        false
+                    } else if ah == 0 {
+                        ss >= self.prog.kept
+                    } else {
+                        se >= self.prog.kept
+                    }
+                }
+                ProgMode::None => false,
+            };
+            if skip {
+                self.skipping = true;
+                return Ok(());
+            }
+            for (slot_pair, &tables) in scan.tables.iter_mut().zip(&raw_tables).take(count) {
+                let dc = if ss == 0 && ah == 0 {
+                    self.slot(tables >> 4, 0)?
+                } else {
+                    0
+                };
+                let ac = if ss > 0 {
+                    self.slot(tables & 15, 4)?
+                } else {
+                    0
+                };
+                *slot_pair = [dc, ac];
+            }
+            if ss == 0 && ah == 0 {
+                self.prog.dc_seen = true;
+                self.luma_seen = true;
+            }
+            self.prog.ss = ss;
+            self.prog.se = se;
+            self.prog.ah = ah;
+            self.prog.al = al;
+            self.prog.eobrun = 0;
+            scan.block = BlockState {
+                coef: ss,
+                ..BlockState::default()
+            };
+        } else {
+            if self.luma_seen {
+                return Err(JpegError::Corrupt);
+            }
+            self.luma_seen = true;
+        }
         self.skipping = false;
         let (width, height) = (info.width, info.height);
         let (max_x, max_y) = (u32::from(info.max.0), u32::from(info.max.1));
@@ -1475,8 +2120,8 @@ impl<'a> JpegDecoder<'a> {
         if count > 1 {
             // Interleaved: MCUs cover the finest component's 8 × 8 blocks
             // at the coarsest sampling.
-            scan.mcus_x = width.div_ceil(8 * max_x);
-            scan.mcus_y = height.div_ceil(8 * max_y);
+            scan.mcus_x = width.div_ceil(8 * max_x) as u16;
+            scan.mcus_y = height.div_ceil(8 * max_y) as u16;
             let mut used = 0;
             for (index, &component) in members[..count].iter().enumerate() {
                 let factors = frame.factors[component];
@@ -1498,8 +2143,8 @@ impl<'a> JpegDecoder<'a> {
             // One component: an MCU is one of its blocks.
             let luma_w = (width * luma_x).div_ceil(max_x);
             let luma_h = (height * luma_y).div_ceil(max_y);
-            scan.mcus_x = luma_w.div_ceil(8);
-            scan.mcus_y = luma_h.div_ceil(8);
+            scan.mcus_x = luma_w.div_ceil(8) as u16;
+            scan.mcus_y = luma_h.div_ceil(8) as u16;
             units[0] = UNIT_LUMA;
             scan.unit_count = 1;
             scan.tile_w = side as u8;
@@ -1551,7 +2196,11 @@ impl<'a> JpegDecoder<'a> {
             input,
             pos: 0,
         };
-        let result = self.decode_mcus(&mut bits, sink);
+        let result = if self.prog.mode == ProgMode::None {
+            self.decode_mcus(&mut bits, sink)
+        } else {
+            self.decode_progressive_mcus(&mut bits, sink)
+        };
         self.bits = bits.state;
         result?;
         if self.scan.mcu_y >= self.scan.mcus_y && !self.is_complete() {
@@ -1565,6 +2214,538 @@ impl<'a> JpegDecoder<'a> {
             }
         }
         Ok(bits.pos)
+    }
+
+    #[inline(never)]
+    fn decode_progressive_mcus(
+        &mut self,
+        bits: &mut Bits<'_>,
+        sink: &mut dyn LumaSink,
+    ) -> Result<(), JpegError> {
+        let restart = self.head.restart;
+        let ss = self.prog.ss;
+        let se = self.prog.se;
+        let ah = self.prog.ah;
+        let al = self.prog.al;
+        let block_start = BlockState {
+            coef: ss,
+            ..BlockState::default()
+        };
+        let (luma_x, luma_y) = self
+            .head
+            .info()
+            .map_or((1u32, 1u32), |i| (u32::from(i.luma.0), u32::from(i.luma.1)));
+        let base = self.base();
+        let coef_start = self.coef_start();
+        loop {
+            let scan = &mut self.scan;
+            if scan.unit == 0 && scan.block == block_start {
+                if scan.mcu_y >= scan.mcus_y {
+                    return Ok(());
+                }
+                if restart != 0 && scan.restart_left == 0 {
+                    if !bits.restart(scan.next_restart)? {
+                        return Ok(());
+                    }
+                    scan.preds = [0; 3];
+                    self.prog.eobrun = 0;
+                    scan.restart_left = restart;
+                    scan.next_restart = (scan.next_restart + 1) & 7;
+                }
+                // Fast-path O(1) EOBRUN skip for AC first scans.
+                if ss > 0 && ah == 0 && self.prog.eobrun > 0 {
+                    let mcus_x = u32::from(scan.mcus_x);
+                    let mcus_y = u32::from(scan.mcus_y);
+                    let mcu_x = u32::from(scan.mcu_x);
+                    let mcu_y = u32::from(scan.mcu_y);
+                    let rem_scan = (mcus_y - mcu_y) * mcus_x - mcu_x;
+                    let rem_rst = if restart != 0 {
+                        u32::from(scan.restart_left)
+                    } else {
+                        rem_scan
+                    };
+                    let skip = u32::from(self.prog.eobrun).min(rem_scan).min(rem_rst);
+                    let idx = mcu_y * mcus_x + mcu_x + skip;
+                    scan.mcu_y = (idx / mcus_x) as u16;
+                    scan.mcu_x = (idx % mcus_x) as u16;
+                    self.prog.eobrun -= skip as u16;
+                    if restart != 0 {
+                        scan.restart_left -= skip as u16;
+                    }
+                    continue;
+                }
+                if self.prog.eobrun == 0 {
+                    bits.refill();
+                    if bits.state.marker.is_some() && bits.state.have <= bits.state.padded {
+                        return Err(JpegError::Truncated);
+                    }
+                }
+            }
+            let unit = scan.units[usize::from(scan.unit) % MAX_UNITS];
+            let member = usize::from(unit & 3) % 3;
+            let luma = unit & UNIT_LUMA != 0;
+            let [dc_slot, ac_slot] = scan.tables[member];
+
+            // Compute luma block index in `luma_bx × luma_by`, or `None` for
+            // chroma or interleaved dummy padding blocks past the image edge.
+            let block_idx = if luma {
+                let (bx, by) = if scan.unit_count > 1 {
+                    (
+                        u32::from(scan.mcu_x) * luma_x + u32::from((unit >> 2) & 1),
+                        u32::from(scan.mcu_y) * luma_y + u32::from((unit >> 3) & 1),
+                    )
+                } else {
+                    (u32::from(scan.mcu_x), u32::from(scan.mcu_y))
+                };
+                if bx < u32::from(self.prog.luma_bx) && by < u32::from(self.prog.luma_by) {
+                    Some(by * u32::from(self.prog.luma_bx) + bx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let counted_block = self.prog.eobrun == 0;
+            if ss == 0 && ah == 0 {
+                // Progressive DC first scan (StreamDc or Buffered).
+                let dc = Huffman::of(
+                    self.scratch,
+                    base + SLOTS_AT + usize::from(dc_slot) * SLOT_BYTES,
+                )?;
+                let Some(dc_val) =
+                    decode_dc_first(bits, &dc, &mut scan.preds[member], al, &mut scan.block)?
+                else {
+                    return Ok(());
+                };
+                if luma {
+                    if self.prog.mode == ProgMode::Buffered {
+                        if let Some(idx) = block_idx {
+                            if let Some(coef_a) = self.scratch.get_mut(coef_start..) {
+                                if let Some(coefs) = block_coefs_mut(
+                                    coef_a,
+                                    self.extra,
+                                    self.prog.cap_a,
+                                    usize::from(self.prog.kept),
+                                    idx,
+                                ) {
+                                    coefs[0] = dc_val;
+                                }
+                            }
+                        }
+                    } else {
+                        // StreamDc: write single luma pixel into MCU tile.
+                        let quant_at = base + QUANT_AT + 128 * usize::from(scan.quant % 4);
+                        let quant0 = self
+                            .scratch
+                            .get(quant_at..quant_at + 2)
+                            .map_or(1, |b| u16::from_ne_bytes([b[0], b[1]]));
+                        let px = dc_to_pixel(dc_val, quant0);
+                        let stride = usize::from(scan.tile_w);
+                        let at =
+                            usize::from((unit >> 3) & 1) * stride + usize::from((unit >> 2) & 1);
+                        if let Some(slot) = self.scratch.get_mut(base + TILE_AT + at) {
+                            *slot = px;
+                        }
+                    }
+                }
+            } else if ss == 0 {
+                // Progressive DC refinement scan (Buffered only).
+                let Some(bit) = bits.receive_raw(1) else {
+                    return Ok(());
+                };
+                if bit != 0 {
+                    if let Some(idx) = block_idx {
+                        if let Some(coef_a) = self.scratch.get_mut(coef_start..) {
+                            if let Some(coefs) = block_coefs_mut(
+                                coef_a,
+                                self.extra,
+                                self.prog.cap_a,
+                                usize::from(self.prog.kept),
+                                idx,
+                            ) {
+                                coefs[0] |= 1i16.wrapping_shl(u32::from(al));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Progressive AC scan (Buffered, single luma component).
+                let idx = block_idx.ok_or(JpegError::Corrupt)?;
+                let (tables, coef_a) = self
+                    .scratch
+                    .split_at_mut_checked(coef_start)
+                    .ok_or(JpegError::Corrupt)?;
+                let ac = Huffman::of(tables, base + SLOTS_AT + usize::from(ac_slot) * SLOT_BYTES)?;
+                let coefs = block_coefs_mut(
+                    coef_a,
+                    self.extra,
+                    self.prog.cap_a,
+                    usize::from(self.prog.kept),
+                    idx,
+                )
+                .ok_or(JpegError::Corrupt)?;
+                let done = if ah == 0 {
+                    decode_ac_first(
+                        bits,
+                        &ac,
+                        coefs,
+                        se,
+                        al,
+                        &mut self.prog.eobrun,
+                        &mut scan.block,
+                    )?
+                } else {
+                    decode_ac_refine(
+                        bits,
+                        &ac,
+                        coefs,
+                        se,
+                        al,
+                        &mut self.prog.eobrun,
+                        &mut scan.block,
+                    )?
+                };
+                if !done {
+                    return Ok(());
+                }
+            }
+
+            #[cfg(test)]
+            if counted_block {
+                self.blocks += 1;
+            }
+            #[cfg(not(test))]
+            let _ = counted_block;
+
+            let scan = &mut self.scan;
+            scan.block = block_start;
+            scan.unit += 1;
+            if scan.unit >= scan.unit_count {
+                scan.unit = 0;
+                scan.restart_left = scan.restart_left.wrapping_sub(1);
+                if self.prog.mode == ProgMode::StreamDc {
+                    self.stream_dc_mcu_done(sink)?;
+                    if self.is_complete() {
+                        return Ok(());
+                    }
+                } else {
+                    scan.mcu_x += 1;
+                    if scan.mcu_x >= scan.mcus_x {
+                        scan.mcu_x = 0;
+                        scan.mcu_y += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes one MCU in [`ProgMode::StreamDc`]: either feeds the baseline
+    /// box downscaler (`dc_bilinear == false`) or gathers the DC row and
+    /// bilinearly resamples it to `out_w × out_h`.
+    fn stream_dc_mcu_done(&mut self, sink: &mut dyn LumaSink) -> Result<(), JpegError> {
+        if !self.prog.dc_bilinear {
+            return self.mcu_done(sink);
+        }
+        let base = self.base();
+        let out_w = self.out_w as usize;
+        let luma_bx = usize::from(self.prog.luma_bx);
+        let luma_by = u32::from(self.prog.luma_by);
+        let tile_w = usize::from(self.scan.tile_w);
+        let tile_h = usize::from(self.scan.tile_h);
+        let horiz_box = luma_bx >= out_w;
+        if horiz_box {
+            self.filter_across()?;
+        } else {
+            let start_x = usize::from(self.scan.mcu_x) * tile_w;
+            let count = tile_w.min(luma_bx.saturating_sub(start_x));
+            let region = self
+                .scratch
+                .get_mut(base + TILE_AT..)
+                .ok_or(JpegError::Corrupt)?;
+            let (tile, rest) = region
+                .split_at_mut_checked(TILE_BYTES)
+                .ok_or(JpegError::Corrupt)?;
+            let means = rest
+                .get_mut(TILE_SIDE * 4 + 4 * out_w..)
+                .ok_or(JpegError::Corrupt)?;
+            for row in 0..tile_h {
+                if let (Some(src), Some(dst)) = (
+                    tile.get(row * tile_w..row * tile_w + count),
+                    means.get_mut(row * luma_bx + start_x..row * luma_bx + start_x + count),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        self.scan.mcu_x += 1;
+        if self.scan.mcu_x >= self.scan.mcus_x {
+            self.scan.mcu_x = 0;
+            self.scan.mcu_y += 1;
+            for row in 0..tile_h {
+                let sy = u32::from(self.prog.dc_y);
+                if sy >= luma_by || self.is_complete() {
+                    break;
+                }
+                let region = self
+                    .scratch
+                    .get_mut(base + SUMS_AT..)
+                    .ok_or(JpegError::Corrupt)?;
+                let (work, means) = region
+                    .split_at_mut_checked(4 * out_w)
+                    .ok_or(JpegError::Corrupt)?;
+                let (prev_row, rest) =
+                    work.split_at_mut_checked(out_w).ok_or(JpegError::Corrupt)?;
+                let (curr_row, rest) =
+                    rest.split_at_mut_checked(out_w).ok_or(JpegError::Corrupt)?;
+                let out_row = rest.get_mut(..out_w).ok_or(JpegError::Corrupt)?;
+                if horiz_box {
+                    let src = means
+                        .get(row * out_w..(row + 1) * out_w)
+                        .ok_or(JpegError::Corrupt)?;
+                    curr_row.copy_from_slice(src);
+                } else {
+                    let src = means
+                        .get(row * luma_bx..(row + 1) * luma_bx)
+                        .ok_or(JpegError::Corrupt)?;
+                    bilinear_row(src, curr_row);
+                }
+                bilinear_vertical_step(
+                    sy,
+                    luma_by,
+                    self.out_h,
+                    &mut self.out_y,
+                    prev_row,
+                    curr_row,
+                    out_row,
+                    sink,
+                )?;
+                self.prog.dc_y += 1;
+            }
+            if horiz_box {
+                self.cols = Columns::start(self.col_spans);
+                self.next_col = 0;
+                if let Some(carry) = self.scratch.get_mut(base + CARRY_AT..base + SUMS_AT) {
+                    carry.fill(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders buffered progressive luma coefficients to `sink` once EOI arrives.
+    /// Reuses the freed Huffman table region (`SLOTS_AT..coef_start`) for row
+    /// sums / bilinear lines so buffered coefficients are never overwritten.
+    #[inline(never)]
+    fn render_buffered(&mut self, sink: &mut dyn LumaSink) -> Result<(), JpegError> {
+        let info = self.head.info().ok_or(JpegError::Corrupt)?;
+        let frame = self.head.frame.ok_or(JpegError::Corrupt)?;
+        let base = self.base();
+        let out_w = self.out_w as usize;
+        let out_h = self.out_h;
+        let luma_bx = usize::from(self.prog.luma_bx);
+        let luma_by = u32::from(self.prog.luma_by);
+        let kept = usize::from(self.prog.kept);
+        let cap_a = self.prog.cap_a;
+        let coef_start = self.coef_start();
+
+        let quant_at = base + QUANT_AT + 128 * usize::from(frame.luma_table % 4);
+        let mut quant = [0u16; 64];
+        {
+            let qbytes = self
+                .scratch
+                .get(quant_at..quant_at + 128)
+                .ok_or(JpegError::Corrupt)?;
+            let qslice: &[u16; 64] =
+                bytemuck::try_from_bytes(qbytes).map_err(|_| JpegError::Corrupt)?;
+            quant.copy_from_slice(qslice);
+        }
+
+        // DC-only buffered image smaller than output along either axis: smooth
+        // bilinear resample straight from the refined DC grid.
+        if kept == 1 && (u32::from(self.scaled_w) < self.out_w || u32::from(self.scaled_h) < out_h)
+        {
+            let (work_all, coef_a) = self
+                .scratch
+                .split_at_mut_checked(coef_start)
+                .ok_or(JpegError::Corrupt)?;
+            let work = work_all
+                .get_mut(base + SLOTS_AT..base + SLOTS_AT + 3 * out_w)
+                .ok_or(JpegError::Corrupt)?;
+            let (prev_row, rest) = work.split_at_mut_checked(out_w).ok_or(JpegError::Corrupt)?;
+            let (curr_row, out_row) = rest.split_at_mut_checked(out_w).ok_or(JpegError::Corrupt)?;
+            let quant0 = quant[0];
+            let step_x = if out_w > 1 && luma_bx > 1 {
+                (((luma_bx as u64 - 1) << 16) / (out_w as u64 - 1)) as u32
+            } else {
+                0
+            };
+            for by in 0..luma_by {
+                if u32::from(self.out_y) >= out_h {
+                    break;
+                }
+                let row_base = by * luma_bx as u32;
+                let dc_px = |bx: usize| -> u8 {
+                    let dc = block_coefs(coef_a, self.extra, cap_a, 1, row_base + bx as u32)
+                        .and_then(|c| c.first().copied())
+                        .unwrap_or(0);
+                    dc_to_pixel(dc, quant0)
+                };
+                if luma_bx == 1 {
+                    curr_row.fill(dc_px(0));
+                } else if luma_bx < out_w {
+                    let mut pos = 0u32;
+                    for slot in curr_row.iter_mut() {
+                        let ix = ((pos >> 16) as usize).min(luma_bx - 1);
+                        let ix1 = (ix + 1).min(luma_bx - 1);
+                        let fx = (pos >> 8) & 0xFF;
+                        let a = u32::from(dc_px(ix));
+                        let b = u32::from(dc_px(ix1));
+                        *slot = ((a * (256 - fx) + b * fx + 128) >> 8) as u8;
+                        pos = pos.saturating_add(step_x);
+                    }
+                } else {
+                    let mut spans = Spans::new(luma_bx as u32, self.out_w);
+                    let short = spans.short;
+                    let inv = [reciprocal(short), reciprocal(short + 1)];
+                    let mut bx = 0usize;
+                    for slot in curr_row.iter_mut() {
+                        let long = spans.next_is_long();
+                        let span = short + u32::from(long);
+                        let mut sum = 0u32;
+                        for _ in 0..span {
+                            sum += u32::from(dc_px(bx.min(luma_bx - 1)));
+                            bx += 1;
+                        }
+                        *slot = divide(sum + span / 2, span, inv[usize::from(long)]) as u8;
+                    }
+                }
+                bilinear_vertical_step(
+                    by,
+                    luma_by,
+                    out_h,
+                    &mut self.out_y,
+                    prev_row,
+                    curr_row,
+                    out_row,
+                    sink,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Full or multi-band IDCT rendering with exact baseline box-filtering.
+        let side = usize::from(self.side);
+        let scaled_w = u32::from(self.scaled_w);
+        let scaled_h = u32::from(self.scaled_h);
+        let double_x = u32::from(info.max.0 > info.luma.0);
+        let double_y = u32::from(info.max.1 > info.luma.1);
+        let short_col = self.col_spans.short;
+        let [short_col_inv, long_col_inv] = self.col_inverse;
+        let (work_all, coef_a) = self
+            .scratch
+            .split_at_mut_checked(coef_start)
+            .ok_or(JpegError::Corrupt)?;
+        let sums_bytes = work_all
+            .get_mut(base + SLOTS_AT..base + SLOTS_AT + 4 * out_w)
+            .ok_or(JpegError::Corrupt)?;
+        sums_bytes.fill(0);
+        let sums: &mut [u32] =
+            bytemuck::try_cast_slice_mut(sums_bytes).map_err(|_| JpegError::Corrupt)?;
+        let mut block = [0i32; 64];
+        let mut tile = [0u8; 64];
+        let mut next_row = 0u32;
+
+        for by in 0..luma_by {
+            if u32::from(self.out_y) >= out_h {
+                break;
+            }
+            for local_y in 0..side {
+                let repeat_y = (1u32 << double_y).min(scaled_h.saturating_sub(next_row));
+                if repeat_y == 0 || u32::from(self.out_y) >= out_h {
+                    break;
+                }
+                for _ in 0..repeat_y {
+                    if u32::from(self.out_y) >= out_h {
+                        break;
+                    }
+                    let mut at = Columns::start(self.col_spans);
+                    let mut total = 0u32;
+                    let mut next_col = 0u32;
+                    for bx in 0..luma_bx {
+                        let idx = by * luma_bx as u32 + bx as u32;
+                        let coefs = block_coefs(coef_a, self.extra, cap_a, kept, idx)
+                            .ok_or(JpegError::Corrupt)?;
+                        let mut ac = false;
+                        block[0] = i32::from(coefs[0]);
+                        for (zz, &val) in coefs.iter().enumerate().skip(1) {
+                            if val != 0 {
+                                if let Some(&nat) = ZIGZAG.get(zz) {
+                                    block[usize::from(nat)] = i32::from(val);
+                                    ac = true;
+                                }
+                            }
+                        }
+                        idct::transform(&mut block, &quant, ac, side as u32, &mut tile, side);
+                        let row_pixels = &tile[local_y * side..(local_y + 1) * side];
+                        let block_cols = (side as u32) << double_x;
+                        let count = block_cols.min(scaled_w.saturating_sub(next_col));
+                        next_col += block_cols;
+                        let mut col = 0u32;
+                        while col < count {
+                            let n = at.left.min(count - col);
+                            for sx in col..col + n {
+                                total += u32::from(row_pixels[(sx >> double_x) as usize]);
+                            }
+                            col += n;
+                            at.left -= n;
+                            if at.left == 0 {
+                                let (span, inv) = if at.long {
+                                    (short_col + 1, long_col_inv)
+                                } else {
+                                    (short_col, short_col_inv)
+                                };
+                                let mean = divide(total + span / 2, span, inv);
+                                if let Some(slot) = sums.get_mut(at.x as usize) {
+                                    *slot += mean;
+                                }
+                                total = 0;
+                                at.x += 1;
+                                at.long = at.spans.next_is_long();
+                                at.left = short_col + u32::from(at.long);
+                            }
+                        }
+                    }
+                    next_row += 1;
+                    self.band_left = self.band_left.saturating_sub(1);
+                    if self.band_left == 0 && u32::from(self.out_y) < out_h {
+                        let band = u32::from(self.band_rows);
+                        let inv = self.row_inverse[usize::from(band > self.rows.short)];
+                        for w in 0..out_w.div_ceil(4) {
+                            let mut word = [0u8; 4];
+                            for (lane, byte) in word.iter_mut().enumerate() {
+                                if let Some(&sum) = sums.get(4 * w + lane) {
+                                    *byte = divide(sum + band / 2, band, inv) as u8;
+                                }
+                            }
+                            if let Some(slot) = sums.get_mut(w) {
+                                *slot = u32::from_ne_bytes(word);
+                            }
+                        }
+                        let row = bytemuck::cast_slice::<u32, u8>(sums);
+                        sink.row(u32::from(self.out_y), row.get(..out_w).unwrap_or_default())
+                            .map_err(JpegError::Sink)?;
+                        sums.fill(0);
+                        self.out_y += 1;
+                        if u32::from(self.out_y) < out_h {
+                            self.band_rows = self.rows.next_len() as u16;
+                            self.band_left = self.band_rows;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn decode_mcus(
@@ -1599,9 +2780,10 @@ impl<'a> JpegDecoder<'a> {
             let member = usize::from(unit & 3) % 3;
             let luma = unit & UNIT_LUMA != 0;
             let [dc, ac] = scan.tables[member];
-            let (tables, work) = self.scratch.split_at_mut(self.base + BLOCK_AT);
-            let dc = Huffman::of(tables, self.base + SLOTS_AT + usize::from(dc) * SLOT_BYTES)?;
-            let ac = Huffman::of(tables, self.base + SLOTS_AT + usize::from(ac) * SLOT_BYTES)?;
+            let base = usize::from(self.base);
+            let (tables, work) = self.scratch.split_at_mut(base + BLOCK_AT);
+            let dc = Huffman::of(tables, base + SLOTS_AT + usize::from(dc) * SLOT_BYTES)?;
+            let ac = Huffman::of(tables, base + SLOTS_AT + usize::from(ac) * SLOT_BYTES)?;
             let block: &mut [i32; 64] = work
                 .get_mut(..BLOCK_BYTES)
                 .and_then(|bytes| bytemuck::try_from_bytes_mut(bytes).ok())
@@ -1640,11 +2822,12 @@ impl<'a> JpegDecoder<'a> {
 
     /// Writes the luma block's pixels into the MCU's tile.
     fn transform(&mut self, unit: u8) -> Result<(), JpegError> {
+        let base = self.base();
         let side = usize::from(self.side);
         let stride = usize::from(self.scan.tile_w);
         let at = usize::from(unit >> 3 & 1) * side * stride + usize::from(unit >> 2 & 1) * side;
-        let (tables, work) = self.scratch.split_at_mut(self.base + BLOCK_AT);
-        let quant_at = self.base + QUANT_AT + 128 * usize::from(self.scan.quant % 4);
+        let (tables, work) = self.scratch.split_at_mut(base + BLOCK_AT);
+        let quant_at = base + QUANT_AT + 128 * usize::from(self.scan.quant % 4);
         let quant: &[u16; 64] = tables
             .get(quant_at..quant_at + 128)
             .and_then(|bytes| bytemuck::try_from_bytes(bytes).ok())
@@ -1683,12 +2866,14 @@ impl<'a> JpegDecoder<'a> {
     /// the scaled columns it covers; every output column a row completes
     /// takes its mean. Columns past the image's are dropped.
     fn filter_across(&mut self) -> Result<(), JpegError> {
+        let base = self.base();
         let scan = self.scan;
         let (tile_w, tile_h) = (usize::from(scan.tile_w), usize::from(scan.tile_h));
         let double = u32::from(scan.double_x);
-        let first = self.next_col;
-        self.next_col = first + (u32::from(scan.tile_w) << double);
-        let count = (u32::from(scan.tile_w) << double).min(self.scaled_w.saturating_sub(first));
+        let first = u32::from(self.next_col);
+        self.next_col = (first + (u32::from(scan.tile_w) << double)) as u16;
+        let count =
+            (u32::from(scan.tile_w) << double).min(u32::from(self.scaled_w).saturating_sub(first));
         if count == 0 {
             return Ok(());
         }
@@ -1697,7 +2882,7 @@ impl<'a> JpegDecoder<'a> {
         let [short_inverse, long_inverse] = self.col_inverse;
         let region = self
             .scratch
-            .get_mut(self.base + TILE_AT..)
+            .get_mut(base + TILE_AT..)
             .ok_or(JpegError::Corrupt)?;
         let (tile, rest) = region
             .split_at_mut_checked(TILE_BYTES)
@@ -1755,17 +2940,18 @@ impl<'a> JpegDecoder<'a> {
     /// every output row whose band of rows is done. Rows past the image's
     /// are dropped.
     fn filter_down(&mut self, sink: &mut dyn LumaSink) -> Result<(), JpegError> {
+        let base = self.base();
         let double = u32::from(self.scan.double_y);
         let height = u32::from(self.scan.tile_h) << double;
-        let first = self.next_row;
-        self.next_row = first + height;
-        let count = height.min(self.scaled_h.saturating_sub(first));
+        let first = u32::from(self.next_row);
+        self.next_row = (first + height) as u16;
+        let count = height.min(u32::from(self.scaled_h).saturating_sub(first));
         let out_w = self.out_w as usize;
         for row in 0..count {
             let source = (row >> double) as usize;
             let region = self
                 .scratch
-                .get_mut(self.base + SUMS_AT..)
+                .get_mut(base + SUMS_AT..)
                 .ok_or(JpegError::Corrupt)?;
             let (sums, means) = region
                 .split_at_mut_checked(4 * out_w)
@@ -1779,7 +2965,7 @@ impl<'a> JpegDecoder<'a> {
                 *sum += u32::from(mean);
             }
             self.band_left = self.band_left.saturating_sub(1);
-            if self.band_left == 0 && self.out_y < self.out_h {
+            if self.band_left == 0 && u32::from(self.out_y) < self.out_h {
                 self.emit_row(sink)?;
                 if self.is_complete() {
                     return Ok(());
@@ -1789,10 +2975,7 @@ impl<'a> JpegDecoder<'a> {
         // The next row of MCUs starts from the left, with nothing carried.
         self.cols = Columns::start(self.col_spans);
         self.next_col = 0;
-        if let Some(carry) = self
-            .scratch
-            .get_mut(self.base + CARRY_AT..self.base + SUMS_AT)
-        {
+        if let Some(carry) = self.scratch.get_mut(base + CARRY_AT..base + SUMS_AT) {
             carry.fill(0);
         }
         Ok(())
@@ -1802,7 +2985,7 @@ impl<'a> JpegDecoder<'a> {
     /// the row to the sink, and clears the sums for the next band.
     fn emit_row(&mut self, sink: &mut dyn LumaSink) -> Result<(), JpegError> {
         let out_w = self.out_w as usize;
-        let at = self.base + SUMS_AT;
+        let at = self.base() + SUMS_AT;
         let Some(sums) = self
             .scratch
             .get_mut(at..at + 4 * out_w)
@@ -1810,7 +2993,7 @@ impl<'a> JpegDecoder<'a> {
         else {
             return Err(JpegError::Corrupt);
         };
-        let band = self.band_rows;
+        let band = u32::from(self.band_rows);
         let inverse = self.row_inverse[usize::from(band > self.rows.short)];
         // Means pack four to a word over sums already read: word `w` takes
         // the means of sums 4w to 4w + 3, so mean k lands on byte k.
@@ -1826,12 +3009,12 @@ impl<'a> JpegDecoder<'a> {
             }
         }
         let row = bytemuck::cast_slice::<u32, u8>(sums);
-        sink.row(self.out_y, row.get(..out_w).unwrap_or_default())
+        sink.row(u32::from(self.out_y), row.get(..out_w).unwrap_or_default())
             .map_err(JpegError::Sink)?;
         sums.fill(0);
         self.out_y += 1;
-        if self.out_y < self.out_h {
-            self.band_rows = self.rows.next_len();
+        if u32::from(self.out_y) < self.out_h {
+            self.band_rows = self.rows.next_len() as u16;
             self.band_left = self.band_rows;
         }
         Ok(())

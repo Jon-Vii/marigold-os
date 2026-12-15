@@ -184,6 +184,7 @@ fn reference_jpeg_rows(file: &[u8], width: u16, height: u16) -> Vec<u8> {
 struct Scratch {
     walk: Vec<u8>,
     window: Vec<u8>,
+    extra: Vec<u8>,
     compressed: Vec<u8>,
     name: Vec<u8>,
     list: Vec<u8>,
@@ -195,6 +196,7 @@ fn scratch() -> Scratch {
     Scratch {
         walk: vec![0xa5; 8192],
         window: vec![0xa5; 24 * 1024],
+        extra: vec![0xa5; 16 * 1024],
         compressed: vec![0xa5; 8192],
         name: vec![0xa5; proto::epub::MAX_ENTRY_NAME_BYTES],
         list: vec![0xa5; 4096],
@@ -208,6 +210,7 @@ fn parts(scratch: &mut Scratch) -> ImageScratch<'_> {
         input,
         stage,
         window: &mut scratch.window,
+        extra: &mut scratch.extra,
         name: &mut scratch.name,
         inflate: &mut scratch.inflate,
     }
@@ -791,6 +794,98 @@ fn stored_and_deflated_jpegs_decode_into_the_pack_without_a_spool() {
         // two decodes differ only by where the pack's clusters fall.
         for pair in writes.chunks(2) {
             assert!(pair[1] <= pair[0] + 16, "{writes:?} portrait={portrait}");
+        }
+    }
+}
+
+/// Progressive JPEGs (SOF2) — small/medium buffered progressive and large
+/// streaming DC-only covers — probe and decode cleanly into both landscape
+/// and portrait packs without spooling, whether stored or deflated.
+#[test]
+fn progressive_jpegs_stored_and_deflated_decode_into_packs() {
+    let small = jpeg::photo(64, 48, true);
+    let medium = jpeg::photo(320, 240, true);
+    let cover = jpeg::photo(1600, 1200, true);
+    let (bytes, _) = book(&[
+        stored("small-prog.jpg", &small),
+        deflated("med-prog.jpeg", &medium),
+        stored("cover-prog.jpg", &cover),
+        deflated("cover-prog.jpeg", &cover),
+    ]);
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+    reader_cache_files::ensure_v2_cache_dirs(&root, KEY).unwrap();
+    let dir = book_images::book_cache_dir(&root, KEY).unwrap();
+    let mut scratch = scratch();
+    let names = [
+        "small-prog.jpg",
+        "med-prog.jpeg",
+        "cover-prog.jpg",
+        "cover-prog.jpeg",
+    ];
+    let files: [&[u8]; 4] = [&small, &medium, &cover, &cover];
+    let is_deflated = [false, true, false, true];
+    let slots = lay_out(&dir, &bytes, &names.map(|name| (name, AT)), &mut scratch);
+    let reads = RefCell::new(Vec::new());
+    let fails = Cell::new(None);
+    for portrait in [false, true] {
+        for (index, &slot) in slots.iter().enumerate() {
+            let before = entry(&dir, slot);
+            assert_eq!(before.format, ImageFormat::Jpeg);
+            assert_eq!(before.probe, ProbeStatus::Supported);
+            let size = pending_size(&before, portrait).expect("still to decode");
+            let page = PageImage {
+                slot,
+                drawn: Some(size),
+            };
+            assert_eq!(
+                decode_one(
+                    &dir,
+                    &bytes,
+                    &reads,
+                    &fails,
+                    page,
+                    portrait,
+                    &mut scratch,
+                    &|| false,
+                ),
+                Some(DecodeOutcome::Decoded),
+                "{} portrait={portrait}",
+                names[index]
+            );
+            let state = entry(&dir, slot).decode(portrait);
+            assert_eq!(state.status, DecodeStatus::Decoded);
+            let (record, rows) = pack_record(&dir, portrait, state.pack_offset);
+            assert!(record.matches(before.path_hash, size.0, size.1));
+            // Match device scratch sizing (24 KB window + 16 KB extra) so the
+            // adaptive progressive buffer chooses the exact same coefficient count.
+            let mut win = vec![0x5au8; 24 * 1024];
+            let mut extra = vec![0x5au8; 16 * 1024];
+            let (cells, rest) = win.split_at_mut(Ditherer::scratch_bytes(size.0.into()));
+            let (packed, rest) = rest.split_at_mut(Ditherer::packed_len(size.0.into()));
+            let inflate_reserve = if is_deflated[index] {
+                JPEG_INFLATE_BYTES
+            } else {
+                0
+            };
+            let (_, dec_scratch) = rest.split_at_mut(inflate_reserve);
+            let mut ditherer = Ditherer::new(cells, size.0.into()).unwrap();
+            let mut decoder =
+                JpegDecoder::with_extra(dec_scratch, &mut extra, size.0.into(), size.1.into())
+                    .unwrap();
+            let mut expected = Vec::new();
+            let mut sink = |_: u32, luma: &[u8]| {
+                ditherer.row(luma, packed).unwrap();
+                expected.extend_from_slice(packed);
+                Ok(())
+            };
+            decoder.feed(files[index], &mut sink).unwrap();
+            decoder.finish().unwrap();
+            assert_eq!(rows, expected, "{} portrait={portrait}", names[index]);
+            assert!(!has_file(&dir, SPOOL_FILE));
         }
     }
 }

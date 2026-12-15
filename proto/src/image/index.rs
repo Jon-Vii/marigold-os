@@ -109,9 +109,11 @@ use crate::epub::{EntryVisitor, ZipEntry};
 /// The file's name in a book's cache directory.
 pub const IMAGE_INDEX_FILE: &str = "IMAGES.BIN";
 pub const IMAGE_INDEX_MAGIC: [u8; 4] = *b"X4IM";
-/// 1 held PNGs only. 2 holds JPEGs too, so an index built before them is
-/// built again, which deletes its packs.
-pub const IMAGE_INDEX_VERSION: u16 = 2;
+/// 1 held PNGs only. 2 added baseline/extended JPEGs. 3 adds progressive
+/// JPEGs (SOF2) and perceptual Atkinson dithering, so indexes built before
+/// it are rebuilt (deleting old packs so previously unsupported SOF2 images
+/// re-probe and images re-dither cleanly).
+pub const IMAGE_INDEX_VERSION: u16 = 3;
 pub const IMAGE_INDEX_HEADER_BYTES: usize = 64;
 pub const IMAGE_FANOUT_AT: u32 = 64;
 pub const IMAGE_FANOUT_BYTES: usize = 2 * (BUCKETS + 1);
@@ -210,8 +212,9 @@ pub enum ProbeStatus {
     Unprobed,
     /// A format and size the decoder takes.
     Supported,
-    /// A real image the decoders do not take (an interlaced PNG, a
-    /// progressive JPEG, one too large, neither): it shows as its alt text.
+    /// A real image the decoders do not take (an interlaced PNG, an
+    /// arithmetic/lossless/CMYK JPEG, one too large, neither): it shows as
+    /// its alt text.
     Unsupported,
     /// The header could not be read or makes no sense.
     Failed,
@@ -1628,10 +1631,14 @@ mod tests {
                 height: 600,
             }
         );
+        // Progressive (SOF2) JPEGs are now supported too; arithmetic (SOF9) is not.
         let mut progressive = jpeg.clone();
         progressive[21] = 0xC2;
+        assert_eq!(probe_image(&progressive), probe_image(&jpeg));
+        let mut arithmetic = jpeg.clone();
+        arithmetic[21] = 0xC9;
         assert_eq!(
-            probe_image(&progressive),
+            probe_image(&arithmetic),
             ImageProbe {
                 status: ProbeStatus::Unsupported,
                 ..probe_image(&jpeg)

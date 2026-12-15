@@ -93,6 +93,9 @@ pub(crate) struct ImageScratch<'a> {
     /// takes the rest; before that, a deflated PNG's inflate output on its
     /// way to the spool, or the index read back a run of entries at a time.
     pub(crate) window: &'a mut [u8],
+    /// The idle OPF arena (16 KB): extra coefficient storage for buffered
+    /// progressive JPEG decoding.
+    pub(crate) extra: &'a mut [u8],
     /// The local header's name, checked against the index entry: the ZIP
     /// name scratch.
     pub(crate) name: &'a mut [u8],
@@ -1112,7 +1115,8 @@ where
         },
         height,
     };
-    let mut decoder = JpegDecoder::new(decoder_scratch, width, height).map_err(jpeg_fault)?;
+    let mut decoder = JpegDecoder::with_extra(decoder_scratch, scratch.extra, width, height)
+        .map_err(jpeg_fault)?;
     sink.sink
         .out
         .push(&record.encode())
