@@ -103,7 +103,7 @@ impl ReadingBlocks for FixtureBlocks {
     }
 
     fn page_box(&self) -> PageBox {
-        PageBox::for_portrait(self.portrait)
+        PageBox::for_layout(self.portrait, self.settings.margins)
     }
 }
 
@@ -517,6 +517,7 @@ fn reading_page_bodies_match_goldens_large_relaxed() {
         weight: FontWeight::Normal,
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
+        ..TypeSettings::DEFAULT
     });
     let default_pages = paginate_block_pages(&fixture(TypeSettings::DEFAULT));
     let pages = paginate_block_pages(&source);
@@ -540,6 +541,7 @@ fn reading_page_bodies_match_goldens_heavy() {
         weight: FontWeight::Heavy,
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
+        ..TypeSettings::DEFAULT
     });
     assert_page_matches_golden(&source, 0, "reading-page-heavy-0");
 }
@@ -555,6 +557,7 @@ fn reading_page_bodies_match_goldens_merriweather() {
         weight: FontWeight::Normal,
         family: FontFamily::Merriweather,
         alignment: Alignment::Justified,
+        ..TypeSettings::DEFAULT
     });
     assert_page_matches_golden(&source, 0, "reading-page-merriweather-0");
 }
@@ -608,6 +611,7 @@ fn small_compact_paginates_no_worse_than_default() {
         weight: FontWeight::Normal,
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
+        ..TypeSettings::DEFAULT
     });
     let default_pages = paginate_block_pages(&fixture(TypeSettings::DEFAULT));
     let pages = paginate_block_pages(&source);

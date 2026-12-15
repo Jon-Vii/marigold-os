@@ -325,23 +325,34 @@ fn expected_page(store: &ReaderStore) -> (Box<Framebuffer>, usize) {
                 let width = natural.min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
+            TextAlign::Right => {
+                let width = natural.min(page_box.right - page_box.left);
+                (page_box.right - width).max(page_box.left)
+            }
             TextAlign::Left | TextAlign::Justify => page_box.x_for(TextRole::Body) + indent,
         };
+        let overhang = chars
+            .iter()
+            .rev()
+            .find(|(_, ch)| !ch.is_ascii_whitespace())
+            .map(|(style, ch)| {
+                let width = advance(*style, *ch);
+                ui::reading::hanging_punctuation_overhang_for_width(*ch, width)
+            })
+            .unwrap_or(0);
         let extra = (line.align == TextAlign::Justify && !line.paragraph_end)
             .then(|| {
                 let space = advance(line.runs[0].0, ' ');
-                ui::reading::justify_extra(x, natural, page_box.right, gaps, space)
+                ui::reading::justify_extra(x, natural, page_box.right + overhang, gaps, space)
             })
             .flatten();
         justified += usize::from(extra.is_some());
-        let (per_gap, mut remainder) =
-            extra.map_or((0, 0), |extra| (extra / gaps as i16, extra % gaps as i16));
+        let mut gap_index = 0usize;
         for (style, ch) in chars {
             if ch == ' ' {
-                x += per_gap;
-                if remainder > 0 {
-                    x += 1;
-                    remainder -= 1;
+                if let Some(extra) = extra {
+                    x += ui::reading::justified_gap_extra(extra, gaps, gap_index);
+                    gap_index += 1;
                 }
             } else {
                 let face = face_of(style);

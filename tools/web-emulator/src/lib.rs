@@ -53,7 +53,7 @@ struct WebEmulator {
     ops: Vec<(f64, Op)>,
     frame_seq: u32,
     last_refresh: u32,
-    snapshot: [u32; 11],
+    snapshot: [u32; 12],
 }
 
 impl WebEmulator {
@@ -71,7 +71,7 @@ impl WebEmulator {
             ops: Vec::new(),
             frame_seq: 0,
             last_refresh: 0,
-            snapshot: [0; 11],
+            snapshot: [0; 12],
         };
         emu.state = emu.state.apply_library_event(
             emu.ctx,
@@ -205,9 +205,10 @@ impl WebEmulator {
         let layout_current = self.store.as_ref().is_some_and(|store| {
             store.type_settings() == self.state.type_settings()
                 && ReadingBlocks::page_box(store)
-                    == ui::reading::PageBox::for_portrait(app_core::is_portrait(
-                        self.state.orientation,
-                    ))
+                    == ui::reading::PageBox::for_layout(
+                        app_core::is_portrait(self.state.orientation),
+                        self.state.margins,
+                    )
         });
         self.store_book == Some(book_index)
             && layout_current
@@ -266,11 +267,12 @@ impl WebEmulator {
                 font_family: self.state.font_family as u8,
                 front_buttons: self.state.front_buttons as u8,
                 alignment: self.state.alignment as u8,
+                margins: self.state.margins as u8,
             },
         );
     }
 
-    fn restore(&mut self, snapshot: [u32; 11]) {
+    fn restore(&mut self, snapshot: [u32; 12]) {
         self.state = self.state.apply_library_event(
             self.ctx,
             LibraryEvent::Restored {
@@ -286,6 +288,7 @@ impl WebEmulator {
                 font_family: snapshot[8] as u8,
                 front_buttons: snapshot[9] as u8,
                 alignment: snapshot[10] as u8,
+                margins: snapshot[11] as u8,
             },
         );
         let book_index = ReaderSource::from_book_id(snapshot[0])
@@ -310,6 +313,7 @@ impl WebEmulator {
             u32::from(persisted.font_family),
             u32::from(persisted.front_buttons),
             u32::from(persisted.alignment),
+            u32::from(persisted.margins),
         ];
     }
 
@@ -582,6 +586,7 @@ pub extern "C" fn x4_restore(
     family: u32,
     front_buttons: u32,
     alignment: u32,
+    margins: u32,
 ) {
     emulator().restore([
         book_id,
@@ -595,6 +600,7 @@ pub extern "C" fn x4_restore(
         family,
         front_buttons,
         alignment,
+        margins,
     ]);
 }
 

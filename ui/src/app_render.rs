@@ -66,6 +66,7 @@ pub fn render_request(fb: &mut Framebuffer, request: RenderRequest, model: &UiRe
         font_weight: request.font_weight,
         font_family: request.font_family,
         alignment: request.alignment,
+        margins: request.margins,
         custom_font_name: model.custom_font_name,
         selection: request.selection,
         chapter: request.chapter,

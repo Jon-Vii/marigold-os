@@ -22,9 +22,10 @@ use hal_ext::nvm::AppStateRecord;
 use heapless::String;
 use proto::book::BookId;
 use proto::epub::{
-    parse_opf_streamed, strip_fragment, Epub3NavStreamParser, EpubTocSink, EpubZipOps,
-    NcxStreamParser, ReadAt, StreamingXmlTokenizer, TocError, XhtmlBlockStreamParser, XhtmlError,
-    ZipInflateScratch, ZipStream, MAX_ENTRY_NAME_BYTES,
+    parse_opf_streamed, strip_fragment, CssRules, CssStreamParser, Epub3NavStreamParser,
+    EpubTocSink, EpubZipOps, NcxStreamParser, ReadAt, StreamingXmlTokenizer, TocError,
+    XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream, CSS_SCRATCH_BYTES,
+    MAX_ENTRY_NAME_BYTES,
 };
 use proto::hyphen::Hyphenation;
 use proto::text::{TextAlign, TextRole};
@@ -1748,6 +1749,8 @@ where
         xhtml: &mut *scratch.xhtml,
         zip_inflate: &mut *scratch.zip_inflate,
         pending: pending_room,
+        css_cache_hash: 0,
+        css_rule_count: 0,
     };
     // One session lays out spines until the request is answered, a button
     // is pressed, the budget is spent, or the book is done, committing the
@@ -1843,6 +1846,10 @@ where
         // writes it as it ends and otherwise only every so often: a press
         // mid-spine loses at most the spines since.
         if stop || last_commit.elapsed().as_millis() >= COMMIT_INTERVAL_MS {
+            if generate_toc_from_headings {
+                spine_scratch.css_cache_hash = 0;
+                spine_scratch.css_rule_count = 0;
+            }
             write_book_progress(
                 root,
                 cache_key,
@@ -1996,6 +2003,10 @@ struct SpineScratch<'a> {
     /// until it knows whether text follows: the container scratch past
     /// `container.xml`, idle while spines are laid out.
     pending: &'a mut [u8],
+    /// Hash of the resolved external stylesheet paths currently parsed in the
+    /// CSS region of `xhtml`, and how many rules live there (0 = invalid).
+    css_cache_hash: u64,
+    css_rule_count: usize,
 }
 
 /// First spine at or after `from` that holds content to lay out.
@@ -2237,10 +2248,49 @@ where
     reader_cache_files::with_v2_sections_dir(root, cache_key.as_str(), |sections_dir| {
         // The XHTML window only stages inflated chunks for the parser (the
         // inflater keeps its own history), so its tail is idle while the
-        // spine streams: the line builder keeps its window of words there.
-        let (xhtml_window, line_window) = scratch
-            .xhtml
-            .split_at_mut(READER_XHTML_SCRATCH - crate::line_window::LINE_WINDOW_BYTES);
+        // spine streams: carve CSS rules (4 KB) and the line repair window
+        // (9 KB) out of it with zero static RAM.
+        let (xhtml_window, rest) = scratch.xhtml.split_at_mut(
+            READER_XHTML_SCRATCH - CSS_SCRATCH_BYTES - crate::line_window::LINE_WINDOW_BYTES,
+        );
+        let (css_buf, line_window) = rest.split_at_mut(CSS_SCRATCH_BYTES);
+        // Sniff `<head>` for `<link rel="stylesheet">` before body streaming
+        // begins (using the idle `line_window` as the CSS inflate buffer).
+        // Chapters that fit whole in `xhtml_window` avoid a second inflate.
+        let prefix = if !zip.is_forward_only() {
+            match zip.read_entry_prefix_streamed(
+                xhtml_entry,
+                &mut *scratch.compressed,
+                xhtml_window,
+                &mut *scratch.zip_inflate,
+            ) {
+                Ok((len, complete)) => Some((len, complete)),
+                Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io.into()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let initial_css_rules = if let Some((prefix_len, _)) = prefix {
+            load_spine_stylesheets(
+                zip,
+                xhtml_path.as_str(),
+                &xhtml_window[..prefix_len],
+                scratch.header,
+                scratch.name,
+                scratch.compressed,
+                line_window,
+                scratch.zip_inflate,
+                css_buf,
+                &mut scratch.css_cache_hash,
+                &mut scratch.css_rule_count,
+            )
+        } else {
+            scratch.css_cache_hash = 0;
+            scratch.css_rule_count = 0;
+            0
+        };
+        let mut css_rules = CssRules::from_existing(css_buf, initial_css_rules);
         let type_settings = library.type_settings();
         let mut sink = LibraryBlockSink {
             library: &mut *library,
@@ -2285,47 +2335,76 @@ where
             paragraph_has_text: false,
             line_image_height: 0,
             line_unindented: false,
+            suppress_next_indent: false,
             window: crate::line_window::LineWindow::new(line_window),
         };
         // Stream the whole member through the resumable block parser in
         // bounded windows: spine XHTML of any size decodes completely, with
-        // no 24 KB prefix truncation. The parser's in-body assumption is
-        // sniffed from the first decoded window, mirroring the
-        // whole-document contains() check.
+        // no prefix truncation. The parser's in-body assumption is sniffed
+        // from the first decoded window, mirroring the whole-document
+        // contains() check.
         let mut tokenizer = StreamingXmlTokenizer::new();
         let mut parser: Option<XhtmlBlockStreamParser> = None;
         let mut parse_error: Option<XhtmlError> = None;
         #[cfg(feature = "bench-serial")]
         let spine_span = build_profile::Span::new(&build_profile::SPINE_READS);
-        let read_result = zip.read_entry_to_sink(
-            xhtml_entry,
-            &mut *scratch.compressed,
-            xhtml_window,
-            &mut *scratch.zip_inflate,
-            &mut |chunk| {
-                #[cfg(feature = "bench-serial")]
-                let _span = build_profile::Span::new(&build_profile::FEEDS);
-                let parser = parser.get_or_insert_with(|| {
-                    let has_body = bytes_contain(chunk, b"<body") || bytes_contain(chunk, b":body");
-                    XhtmlBlockStreamParser::new(!has_body)
-                });
-                tokenizer
-                    .feed_xhtml_blocks(chunk, parser, None, &mut sink)
-                    .map_err(|err| {
-                        parse_error = Some(err);
-                        proto::epub::ZipError::Inflate
-                    })
-            },
-        );
+        let read_result = if let Some((prefix_len, true)) = prefix {
+            #[cfg(feature = "bench-serial")]
+            let _span = build_profile::Span::new(&build_profile::FEEDS);
+            let chunk = &xhtml_window[..prefix_len];
+            let parser = parser.get_or_insert_with(|| {
+                let has_body = bytes_contain(chunk, b"<body") || bytes_contain(chunk, b":body");
+                XhtmlBlockStreamParser::new(!has_body)
+            });
+            tokenizer
+                .feed_xhtml_blocks(chunk, parser, Some(&mut css_rules), &mut sink)
+                .map_err(|err| {
+                    parse_error = Some(err);
+                    proto::epub::ZipError::Inflate
+                })
+        } else {
+            zip.read_entry_to_sink(
+                xhtml_entry,
+                &mut *scratch.compressed,
+                xhtml_window,
+                &mut *scratch.zip_inflate,
+                &mut |chunk| {
+                    #[cfg(feature = "bench-serial")]
+                    let _span = build_profile::Span::new(&build_profile::FEEDS);
+                    let parser = parser.get_or_insert_with(|| {
+                        let has_body =
+                            bytes_contain(chunk, b"<body") || bytes_contain(chunk, b":body");
+                        XhtmlBlockStreamParser::new(!has_body)
+                    });
+                    tokenizer
+                        .feed_xhtml_blocks(chunk, parser, Some(&mut css_rules), &mut sink)
+                        .map_err(|err| {
+                            parse_error = Some(err);
+                            proto::epub::ZipError::Inflate
+                        })
+                },
+            )
+        };
         #[cfg(feature = "bench-serial")]
         drop(spine_span);
+        let saw_inline_style = parser
+            .as_ref()
+            .is_some_and(XhtmlBlockStreamParser::saw_inline_style);
         if sink.interrupted {
+            if saw_inline_style {
+                scratch.css_cache_hash = 0;
+                scratch.css_rule_count = 0;
+            }
             return Err(ReaderCacheError::Interrupted);
         }
         match read_result {
             Ok(()) => {
                 if let Some(parser) = parser.as_mut() {
                     if let Err(err) = tokenizer.finish_xhtml_blocks(parser, &mut sink) {
+                        if saw_inline_style {
+                            scratch.css_cache_hash = 0;
+                            scratch.css_rule_count = 0;
+                        }
                         if sink.interrupted {
                             return Err(ReaderCacheError::Interrupted);
                         }
@@ -2344,6 +2423,10 @@ where
                         err
                     );
                 } else {
+                    if saw_inline_style {
+                        scratch.css_cache_hash = 0;
+                        scratch.css_rule_count = 0;
+                    }
                     return Err(err.into());
                 }
             }
@@ -2352,6 +2435,10 @@ where
             // mark the book partial, and carry on with the next chapter
             // rather than refusing to open the whole book.
             Err(proto::epub::ZipError::Io) => {
+                if saw_inline_style {
+                    scratch.css_cache_hash = 0;
+                    scratch.css_rule_count = 0;
+                }
                 return Err(proto::epub::ZipError::Io.into());
             }
             Err(err) => {
@@ -2364,10 +2451,17 @@ where
             }
         }
         if sink.write_failed {
+            if saw_inline_style {
+                scratch.css_cache_hash = 0;
+                scratch.css_rule_count = 0;
+            }
             return Err(ReaderCacheError::CacheWrite);
         }
         if let (Some((first, last)), Some(images)) = (sink.unprobed, images) {
             let generated_toc = sink.generated_toc_for_spine;
+            let _ = sink;
+            scratch.css_cache_hash = 0;
+            scratch.css_rule_count = 0;
             take_back_first_pass(library, run, spine_index, generated_toc);
             probe_spine_images(images, zip, first..=last, scratch, preparation, spine_index)?;
             return Ok(SpinePass::Again);
@@ -2375,15 +2469,95 @@ where
         if !sink.run_full {
             sink.finish_spine(false);
         }
-        if sink.write_failed {
+        let write_failed = sink.write_failed;
+        let run_full = sink.run_full;
+        let _ = sink;
+        if saw_inline_style {
+            scratch.css_cache_hash = 0;
+            scratch.css_rule_count = 0;
+        }
+        if write_failed {
             return Err(ReaderCacheError::CacheWrite);
         }
-        Ok(SpinePass::Laid(if sink.run_full {
+        Ok(SpinePass::Laid(if run_full {
             SpineOutcome::RunFull
         } else {
             SpineOutcome::Laid
         }))
     })
+}
+
+/// Loads any `<link rel="stylesheet">` CSS files referenced by `xhtml_prefix`
+/// into `css_buf`, reusing the idle `io_window` as the inflate output buffer.
+/// Caches across consecutive spines sharing the same stylesheet set. Kept out
+/// of line so its local path buffer stays off the XHTML parse stack frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_spine_stylesheets<Z: EpubZipOps>(
+    zip: &mut Z,
+    xhtml_path: &str,
+    xhtml_prefix: &[u8],
+    header: &mut [u8; READER_HEADER_SCRATCH],
+    name: &mut [u8; MAX_ENTRY_NAME_BYTES],
+    compressed: &mut [u8; READER_COMPRESSED_SCRATCH],
+    io_window: &mut [u8],
+    zip_inflate: &mut ZipInflateScratch,
+    css_buf: &mut [u8],
+    css_cache_hash: &mut u64,
+    css_rule_count: &mut usize,
+) -> usize {
+    const MAX_STYLESHEETS: usize = 4;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut count = 0usize;
+    let mut resolved = String::<MAX_ENTRY_NAME_BYTES>::new();
+    proto::epub::for_each_stylesheet_href(xhtml_prefix, |href| {
+        if count >= MAX_STYLESHEETS {
+            return;
+        }
+        resolved.clear();
+        if resolve_epub_href(xhtml_path, href, &mut resolved).is_ok() {
+            for &b in resolved.as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            count += 1;
+        }
+    });
+    if count == 0 {
+        *css_cache_hash = 0;
+        *css_rule_count = 0;
+        return 0;
+    }
+    if hash != 0 && *css_cache_hash == hash {
+        return *css_rule_count;
+    }
+    let mut rules = CssRules::new(css_buf);
+    let mut loaded = 0usize;
+    proto::epub::for_each_stylesheet_href(xhtml_prefix, |href| {
+        if loaded >= MAX_STYLESHEETS {
+            return;
+        }
+        resolved.clear();
+        if resolve_epub_href(xhtml_path, href, &mut resolved).is_err() {
+            return;
+        }
+        loaded += 1;
+        let Ok(entry) = zip.find_entry(resolved.as_str(), header, name) else {
+            return;
+        };
+        let mut css_parser = CssStreamParser::new();
+        let _ = zip.read_entry_to_sink(entry, compressed, io_window, zip_inflate, &mut |chunk| {
+            css_parser.feed(chunk, &mut rules);
+            Ok(())
+        });
+        css_parser.finish(&mut rules);
+    });
+    let rule_count = rules.len();
+    *css_cache_hash = hash;
+    *css_rule_count = rule_count;
+    rule_count
 }
 
 /// Probes the images a spine's first pass marked, between its passes.

@@ -1014,6 +1014,7 @@ fn open_loading_plate_request(
     request.font_weight = type_settings.weight;
     request.font_family = type_settings.family;
     request.alignment = type_settings.alignment;
+    request.margins = type_settings.margins;
     // Continuation steps keep the same loading plate. Repainting it between
     // spines adds a full panel refresh to every preparation step. The plate
     // shows no page, so a resume whose target only resolved after the first
@@ -1707,6 +1708,7 @@ fn restore_saved_state(
         font_family: record.font_family,
         front_buttons: record.front_buttons,
         alignment: record.alignment,
+        margins: record.margins,
     });
 }
 
@@ -1773,6 +1775,8 @@ fn sleep_request_from_saved_state(
             .unwrap_or(display::font::FontFamily::Literata),
         alignment: display::font::Alignment::from_u8(record.alignment)
             .unwrap_or(display::font::Alignment::Justified),
+        margins: display::font::Margins::from_u8(record.margins)
+            .unwrap_or(display::font::Margins::Narrow),
         last_button: None,
         aux_raw: 0,
         nav_raw: 0,
@@ -1823,6 +1827,7 @@ fn progress_record(
         font_family: record.font_family,
         front_buttons: record.front_buttons,
         alignment: record.alignment,
+        margins: record.margins,
         source_hash,
         source_size,
     }

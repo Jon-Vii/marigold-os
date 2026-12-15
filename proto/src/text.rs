@@ -19,6 +19,7 @@ pub enum TextRole {
 pub enum TextAlign {
     Left,
     Center,
+    Right,
     Justify,
 }
 

@@ -104,6 +104,7 @@ pub struct UiShell<'a> {
     pub font_weight: display::font::FontWeight,
     pub font_family: display::font::FontFamily,
     pub alignment: display::font::Alignment,
+    pub margins: display::font::Margins,
     pub custom_font_name: &'a str,
     pub selection: u16,
     pub chapter: u16,

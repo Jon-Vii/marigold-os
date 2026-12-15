@@ -10,8 +10,8 @@
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
     draw_text, family_weighted, fixed_ceil, fixed_round, literata, measure_text,
-    style_from_marker_code, Alignment, BitmapFont, FontSize, FontStyle, LineSpacing, TypeSettings,
-    STYLE_MARKER,
+    style_from_marker_code, superscript_fallback, Alignment, BitmapFont, FontSize, FontStyle,
+    LineSpacing, Margins, TypeSettings, STYLE_MARKER,
 };
 use proto::cache::{BlockRecord, PageRecord};
 use proto::image::fit_inside;
@@ -51,7 +51,47 @@ impl PageBox {
     };
 
     pub const fn for_portrait(portrait: bool) -> Self {
+        Self::for_layout(portrait, Margins::Narrow)
+    }
+
+    /// Page text box for the given orientation and [`Margins`] setting.
+    /// Vertical bounds stay identical across margin presets so decoded
+    /// images keep one vertical fit per orientation.
+    pub const fn for_layout(portrait: bool, margins: Margins) -> Self {
+        let inset = Self::horizontal_inset(portrait, margins);
         if portrait {
+            Self {
+                left: inset,
+                right: FbFrame::Portrait.width() as i16 - inset,
+                top: Self::PORTRAIT.top,
+                bottom: Self::PORTRAIT.bottom,
+            }
+        } else {
+            Self {
+                left: inset,
+                right: display::WIDTH as i16 - inset,
+                top: Self::LANDSCAPE.top,
+                bottom: Self::LANDSCAPE.bottom,
+            }
+        }
+    }
+
+    /// Horizontal inset from each screen edge in pixels for `portrait` and
+    /// `margins`.
+    pub const fn horizontal_inset(portrait: bool, margins: Margins) -> i16 {
+        match (portrait, margins) {
+            (_, Margins::Narrow) => 8,
+            (false, Margins::Book) => 40,
+            (false, Margins::Wide) => 72,
+            (true, Margins::Book) => 24,
+            (true, Margins::Wide) => 40,
+        }
+    }
+
+    /// The full-bleed (Narrow-margin) box of the same orientation, which
+    /// image fitting and decoding key off.
+    pub const fn frame_box(self) -> Self {
+        if self.bottom == Self::PORTRAIT.bottom {
             Self::PORTRAIT
         } else {
             Self::LANDSCAPE
@@ -376,29 +416,169 @@ impl PageCursor {
 
     pub fn next_page(&mut self, source: &impl ReadingBlocks) -> Option<PageRecord> {
         let first_block = self.next_block;
-        if first_block >= source.block_count() {
+        let total_blocks = source.block_count();
+        if first_block >= total_blocks {
             return None;
         }
         let bounds = source.page_box();
+        let page_room = i32::from(bounds.bottom - bounds.top);
         let mut y = i32::from(bounds.top);
-        while self.next_block < source.block_count() {
-            let index = self.next_block;
+        let mut end = first_block;
+        while end < total_blocks {
             // Measure once: block_ink_height would wrap the same text again.
-            let height = i32::from(block_height(source, index));
-            let ink_height = height - i32::from(paragraph_gap_after(source, index));
-            if (y + ink_height > i32::from(bounds.bottom) || source.page_break_before(index))
+            let height = i32::from(block_height(source, end));
+            let ink_height = height - i32::from(paragraph_gap_after(source, end));
+            if (y + ink_height > i32::from(bounds.bottom) || source.page_break_before(end))
                 && y > i32::from(bounds.top)
             {
                 break;
             }
-            self.next_block += 1;
+            end += 1;
             y += height;
         }
+
+        // Fine-press pagination adjustments: stateless 1-pass lookahead using
+        // block metadata when there is a following page without a forced break.
+        if end < total_blocks && !source.page_break_before(end) && end > first_block + 1 {
+            end = adjust_page_break(source, first_block, end, total_blocks, page_room);
+        }
+
+        self.next_block = end;
         Some(PageRecord {
             first_block: first_block as u16,
-            block_count: (self.next_block - first_block) as u16,
+            block_count: (end - first_block) as u16,
         })
     }
+}
+
+fn is_heading_role(role: TextRole) -> bool {
+    matches!(
+        role,
+        TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+    )
+}
+
+fn is_body_text_block(record: BlockRecord) -> bool {
+    record.role == TextRole::Body && !record.is_image()
+}
+
+/// True paragraph start, independent of whether first-line indent was
+/// suppressed (e.g. flush-left opening paragraph or `text-indent: 0`).
+fn is_true_paragraph_start(source: &impl ReadingBlocks, index: usize) -> bool {
+    index == 0 || source.paragraph_end(index - 1)
+}
+
+/// Whether `index` is a short caption immediately following an image block:
+/// either styled italic/centered (up to 2 lines) or a single-line block.
+fn is_caption_following_image(
+    source: &impl ReadingBlocks,
+    index: usize,
+    total_blocks: usize,
+) -> bool {
+    let Some(record) = source.block(index) else {
+        return false;
+    };
+    if record.role != TextRole::Body || record.is_image() {
+        return false;
+    }
+    let single_line = source.paragraph_end(index) && record.line_count == 1;
+    if single_line {
+        return true;
+    }
+    let styled_caption = matches!(
+        source.block_style(index),
+        FontStyle::Italic | FontStyle::BoldItalic
+    ) || record.align == TextAlign::Center;
+    let at_most_two_lines = source.paragraph_end(index)
+        || (index + 1 < total_blocks
+            && !source.paragraph_end(index)
+            && source.paragraph_end(index + 1));
+    styled_caption && at_most_two_lines
+}
+
+/// Stateless 1-pass widow/orphan control and keep-with-next adjustment for a
+/// page tentatively spanning `first_block..end`. Always leaves at least one
+/// block on the page (`end > first_block`).
+fn adjust_page_break(
+    source: &impl ReadingBlocks,
+    first_block: usize,
+    mut end: usize,
+    total_blocks: usize,
+    page_room: i32,
+) -> usize {
+    // 1. Orphan control: avoid stranding the first line of a multi-line body
+    // paragraph alone at the bottom of the page.
+    let mut pulled_line = false;
+    if end > first_block + 1 {
+        let last = end - 1;
+        if source.block(last).is_some_and(is_body_text_block)
+            && is_true_paragraph_start(source, last)
+            && !source.paragraph_end(last)
+        {
+            end = last;
+            pulled_line = true;
+        }
+    }
+
+    // 2. Widow control: avoid stranding the final line of a multi-line body
+    // paragraph alone at the top of the next page when pulling 1 line cleanly
+    // avoids it (leaving at least 2 lines on this page, or moving the whole
+    // paragraph if it had 2 lines).
+    if !pulled_line && end > first_block + 1 {
+        let last = end - 1;
+        if source.block(end).is_some_and(is_body_text_block)
+            && source.block(last).is_some_and(is_body_text_block)
+            && !source.paragraph_end(last)
+            && source.paragraph_end(end)
+            && (is_true_paragraph_start(source, last) || !is_true_paragraph_start(source, last - 1))
+        {
+            let needed =
+                i32::from(block_height(source, last)) + i32::from(block_ink_height(source, end));
+            if needed <= page_room {
+                end = last;
+            }
+        }
+    }
+
+    // 3. Keep headings with next: pull a trailing heading (or contiguous
+    // heading run, including one exposed by pulling an orphan line above)
+    // onto the next page alongside its following block when they fit together.
+    let mut head_start = end;
+    while head_start > first_block
+        && source
+            .block(head_start - 1)
+            .is_some_and(|record| is_heading_role(record.role))
+    {
+        head_start -= 1;
+    }
+    if head_start < end && head_start > first_block && !source.page_break_before(end) {
+        let mut needed = i32::from(block_ink_height(source, end));
+        for index in head_start..end {
+            needed += i32::from(block_height(source, index));
+        }
+        if needed <= page_room {
+            end = head_start;
+        }
+    }
+
+    // 4. Keep captions with their preceding image: when an image sits at the
+    // page bottom and its caption spilled onto the next page, pull the image
+    // down if both fit on a fresh page together.
+    if end > first_block + 1
+        && source
+            .block(end - 1)
+            .is_some_and(|record| record.is_image())
+        && !source.page_break_before(end)
+        && is_caption_following_image(source, end, total_blocks)
+    {
+        let needed =
+            i32::from(block_height(source, end - 1)) + i32::from(block_ink_height(source, end));
+        if needed <= page_room {
+            end -= 1;
+        }
+    }
+
+    end
 }
 
 /// Count pages with the same walk used to build the firmware's bounded index.
@@ -551,7 +731,9 @@ fn inline_image_size(token: InlineImageToken, column: u16, rows: u16) -> (u16, u
 }
 
 /// An image block's image, for a block starting at row `top`: centred in
-/// the column by the width its token records, below the top gap.
+/// the frame column by the width its token records, below the top gap.
+/// Using the full frame box keeps decoded images drawing cleanly under wider
+/// editorial margins without re-decoding.
 fn place_image<'a>(
     settings: TypeSettings,
     page_box: PageBox,
@@ -559,14 +741,15 @@ fn place_image<'a>(
     record: BlockRecord,
     text: &'a str,
 ) -> ReaderImage<'a> {
-    let column = (page_box.right - page_box.left).max(0) as u16;
+    let frame_box = page_box.frame_box();
+    let column = (frame_box.right - frame_box.left).max(0) as u16;
     let token = decode_image_token(text);
     let width = token.map_or(column, |token| token.width.min(column));
     ReaderImage {
-        x: page_box.left + ((column - width) / 2) as i16,
+        x: frame_box.left + ((column - width) / 2) as i16,
         y: top + image_top_gap(settings),
         width,
-        height: image_rows(page_box, record) as u16,
+        height: image_rows(frame_box, record) as u16,
         slot: token.map(|token| token.slot),
         alt: token.map_or("", |token| token.alt),
         alt_font: body_font(settings, FontStyle::Italic),
@@ -725,6 +908,24 @@ pub fn draw_reading_page_body_while(
                     );
                 }
             }
+            TextAlign::Right => {
+                if block.record.line_count == 1 {
+                    let width = styled_text_ink_width(block.text, settings, block.style)
+                        .min(page_box.right - page_box.left);
+                    let x = (page_box.right - width).max(page_box.left);
+                    draw_styled_line(fb, settings, block.text, x, block.y, block.style);
+                } else {
+                    draw_right_wrapped_literata(
+                        fb,
+                        block.font,
+                        block.text,
+                        page_box.x_for(role),
+                        block.y,
+                        page_box.right,
+                        block.advance,
+                    );
+                }
+            }
         };
         true
     });
@@ -745,9 +946,9 @@ pub struct InlineImages {
 impl InlineImages {
     /// For a line whose record [`BlockRecord::has_inline_images`].
     pub fn for_line(source: &impl ReadingBlocks, record: BlockRecord) -> Self {
-        let page_box = source.page_box();
+        let frame_box = source.page_box().frame_box();
         Self {
-            column: (page_box.right - page_box.left).max(0) as u16,
+            column: (frame_box.right - frame_box.left).max(0) as u16,
             rows: inline_rows(record) as u16,
             alt_font: body_font(source.type_settings(), FontStyle::Italic),
         }
@@ -864,7 +1065,8 @@ pub fn draw_justified_inline_line(
 ) -> i16 {
     let gaps = justify_gap_count(text);
     let natural = inline_line_ink_width(text, settings, default_style);
-    let Some(extra) = justify_inline_extra(x, natural, right, gaps) else {
+    let overhang = hanging_punctuation_overhang(text, settings, default_style);
+    let Some(extra) = justify_inline_extra(x, natural, right + overhang, gaps) else {
         return draw_inline_styled_line(
             fb,
             settings,
@@ -876,8 +1078,7 @@ pub fn draw_justified_inline_line(
             draw_image,
         );
     };
-    let per_gap = extra / gaps as i16;
-    let mut remainder = extra % gaps as i16;
+    let mut gap_index = 0usize;
     let mut cursor_x = x;
     walk_styled_words(text, default_style, |step| {
         match step {
@@ -887,11 +1088,9 @@ pub fn draw_justified_inline_line(
                 );
             }
             StyledWordStep::Gap(style) => {
-                cursor_x += measure_text(body_font(settings, style), " ") as i16 + per_gap;
-                if remainder > 0 {
-                    cursor_x += 1;
-                    remainder -= 1;
-                }
+                cursor_x += measure_text(body_font(settings, style), " ") as i16
+                    + justified_gap_extra(extra, gaps, gap_index);
+                gap_index += 1;
             }
         }
         true
@@ -942,6 +1141,21 @@ fn draw_inline_line(
             let width = inline_line_ink_width(block.text, settings, block.style)
                 .min(page_box.right - page_box.left);
             let x = ((page_box.left + page_box.right - width) / 2).max(page_box.left);
+            draw_inline_styled_line(
+                fb,
+                settings,
+                &images,
+                block.text,
+                x,
+                block.y,
+                block.style,
+                draw_image,
+            );
+        }
+        TextAlign::Right => {
+            let width = inline_line_ink_width(block.text, settings, block.style)
+                .min(page_box.right - page_box.left);
+            let x = (page_box.right - width).max(page_box.left);
             draw_inline_styled_line(
                 fb,
                 settings,
@@ -1056,43 +1270,45 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// page ends 8 rows higher, clear of the bezel. v26: a justified line left
 /// ragged, or a third hyphenated line in a row, has the lines around it
 /// broken again for the best fit, which moves line ends there.
-const READER_LAYOUT_VERSION: u16 = 26;
+/// v27: EPUB CSS stylesheets and inline `<style>` rules (right alignment,
+/// bold/italic, hidden classes, `text-indent: 0`, margin scene breaks,
+/// `white-space: pre`), `<pre>`/`<cite>`/`<sup>` semantics, widow/orphan
+/// control & keep-with-next, flush-left opening paragraphs after headings,
+/// scene breaks, and blockquotes, and configurable reading margins packed
+/// into the layout config.
+const READER_LAYOUT_VERSION: u16 = 27;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must
 /// read as stale on the other (an SD card can move between an X4 and an
-/// X3). Zero on the X4's 800x480 keeps every existing cache valid; other
-/// geometries claim a disjoint version band well clear of routine bumps.
-/// (64, not the former 256 or 128: the config field gained the portrait
-/// bit and then the alignment bit, so version + salt must stay under 128
-/// to fit the u16.)
+/// X3). Zero on the X4's 800x480; other geometries claim a disjoint band
+/// (`32..64`).
 const PANEL_LAYOUT_SALT: u16 = if display::WIDTH == 800 && display::HEIGHT == 480 {
     0
 } else {
-    64
+    32
 };
 
 // Versions stay below the salt so the two panels' bands never meet.
-const _: () =
-    assert!(READER_LAYOUT_VERSION < 64 && READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT < 128);
+const _: () = assert!(READER_LAYOUT_VERSION < 32 && READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT < 64);
 
 /// Section cache layout config: the wrap-rule version plus the layout the
 /// section was paginated under. Stored in cache headers; a mismatch on
 /// load invalidates the cached pagination and rebuilds it. Bit layout:
 /// spacing in bits 0-1 (a spacing change only re-walks heights, so the
-/// load check masks these off), size in bits 2-3, weight in bit 4, family
-/// in bits 5-6, portrait in bit 7, version in bits 8-14, and left
-/// alignment in bit 15 (zero for justified, so caches built before the
-/// setting existed stay valid). Size, weight, family, the page box, and
-/// alignment all change wrap points, so a change in any forces a full
-/// rebuild.
+/// load check masks these off with `& !0b11`), mixed-radix `(margins, family,
+/// size)` in bits 2-6 (`0..27`), weight in bit 7, portrait in bit 8,
+/// alignment in bit 9, and `(version + panel salt)` in bits 10-15. Size,
+/// weight, family, margins, the page box, and alignment all change wrap
+/// points, so a change in any forces a full rebuild.
 pub fn reader_layout_config(settings: TypeSettings, portrait: bool) -> u16 {
-    ((settings.alignment as u16) << 15)
-        | ((READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT) << 8)
-        | ((portrait as u16) << 7)
-        | ((settings.family as u16) << 5)
-        | ((settings.weight as u16) << 4)
-        | ((settings.size as u16) << 2)
+    let packed_3 =
+        (settings.margins as u16) * 9 + (settings.family as u16) * 3 + (settings.size as u16);
+    ((READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT) << 10)
+        | ((settings.alignment as u16) << 9)
+        | ((portrait as u16) << 8)
+        | ((settings.weight as u16) << 7)
+        | (packed_3 << 2)
         | settings.spacing as u16
 }
 
@@ -1162,21 +1378,68 @@ pub fn paragraph_indent(size: FontSize) -> i16 {
     }
 }
 
+/// Whether `text` is a decorative scene-break separator (`* * *`, `***`,
+/// `---`, `—`, etc.).
+pub fn is_scene_break_text(text: &str) -> bool {
+    let mut mark: Option<char> = None;
+    let mut count = 0u8;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '*' | '-' | '\u{2014}' | '\u{00B7}' | '\u{2022}' | '~') {
+            if let Some(prev) = mark {
+                if prev != ch {
+                    return false;
+                }
+            } else {
+                mark = Some(ch);
+            }
+            count = count.saturating_add(1);
+            continue;
+        }
+        return false;
+    }
+    match mark {
+        Some('\u{2014}') => count >= 1,
+        Some(_) => count >= 3,
+        None => false,
+    }
+}
+
+/// Whether a block with `(role, align, text)` opens a new section or pause
+/// after which the next body paragraph should be set flush-left (no
+/// first-line indent): headings, block quotes, and centred scene breaks.
+pub fn suppresses_following_indent(role: TextRole, align: TextAlign, text: &str) -> bool {
+    matches!(
+        role,
+        TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3 | TextRole::BlockQuote
+    ) || (role == TextRole::Body && align == TextAlign::Center && is_scene_break_text(text))
+}
+
 /// The first-line indent block `index` draws with, or 0 when it takes none:
-/// non-Body roles, centered text, and continuation lines of a paragraph that
-/// wrapped or carried across a section boundary all stay flush left.
+/// non-Body roles, centered/right-aligned text, continuation lines of a
+/// paragraph, paragraphs immediately following a heading, scene break, or
+/// blockquote, and paragraphs marked unindented (CSS `text-indent: 0`,
+/// `<pre>`, drop caps) all stay flush left.
 pub fn block_first_line_indent(source: &impl ReadingBlocks, index: usize) -> i16 {
     let Some(record) = source.block(index) else {
         return 0;
     };
-    if matches!(record.role, TextRole::Body)
-        && matches!(record.align, TextAlign::Left | TextAlign::Justify)
-        && source.paragraph_start(index)
+    if !matches!(record.role, TextRole::Body)
+        || !matches!(record.align, TextAlign::Left | TextAlign::Justify)
+        || !source.paragraph_start(index)
     {
-        paragraph_indent(source.type_settings().size)
-    } else {
-        0
+        return 0;
     }
+    if index > 0 {
+        if let Some(prev) = source.block(index - 1) {
+            if suppresses_following_indent(prev.role, prev.align, source.block_text(index - 1)) {
+                return 0;
+            }
+        }
+    }
+    paragraph_indent(source.type_settings().size)
 }
 
 pub fn reader_x_for(role: TextRole) -> i16 {
@@ -1209,6 +1472,16 @@ impl InkCursor {
         } else {
             ch as u16
         };
+        if let Some((sup_font, digit, _)) = superscript_fallback(font, codepoint) {
+            if let Some(metric) = sup_font.metric(digit) {
+                let advance = fixed_round(self.advance_fp);
+                let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
+                self.right = self.right.max(glyph_right);
+                self.advance_fp += metric.advance_fp as i32;
+                self.previous = None;
+                return;
+            }
+        }
         let (drawn, metric) = match font.metric(codepoint) {
             Some(metric) => (codepoint, metric),
             None => {
@@ -1274,6 +1547,18 @@ impl InkCursor {
         } else {
             ch as u16
         };
+        if let Some((sup_font, digit, _)) = superscript_fallback(font, codepoint) {
+            if let Some(metric) = sup_font.metric(digit) {
+                let advance = fixed_round(self.advance_fp);
+                let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
+                self.right = self.right.max(glyph_right);
+                self.advance_fp += metric.advance_fp as i32;
+                self.previous = None;
+                piece.push_metric(&metric);
+                piece.last = None;
+                return;
+            }
+        }
         let (drawn, metric) = match font.metric(codepoint) {
             Some(metric) => (codepoint, metric),
             None => {
@@ -1439,6 +1724,13 @@ impl InkPiece {
         } else {
             ch as u16
         };
+        if let Some((sup_font, digit, _)) = superscript_fallback(font, codepoint) {
+            if let Some(metric) = sup_font.metric(digit) {
+                self.push_metric(&metric);
+                self.last = None;
+                return;
+            }
+        }
         let found = font
             .metric(codepoint)
             .map(|metric| (codepoint, metric))
@@ -1840,8 +2132,111 @@ pub fn walk_styled_words(
     true
 }
 
+/// Maximum right-margin optical protrusion (in pixels) for trailing hanging
+/// punctuation on justified lines. Keeps hanging punctuation clear of the
+/// bezel even under `Margins::Narrow`.
+pub const MAX_HANGING_OVERHANG: i16 = 6;
+
+/// Fraction `(num, den)` of glyph width to protrude a trailing punctuation
+/// character into the right margin on justified lines.
+const fn hanging_punctuation_ratio(ch: char) -> Option<(i16, i16)> {
+    match ch {
+        '-' | '\u{2010}' | '.' | ',' => Some((3, 4)),
+        '\u{201D}' | '\u{2019}' | '"' | '\'' | '\u{00BB}' | '\u{203A}' => Some((1, 2)),
+        _ => None,
+    }
+}
+
+/// Optical right-margin protrusion in pixels for a trailing character of
+/// measured advance `width`, or `0` for characters that do not hang.
+pub const fn hanging_punctuation_overhang_for_width(ch: char, width: i16) -> i16 {
+    let Some((num, den)) = hanging_punctuation_ratio(ch) else {
+        return 0;
+    };
+    let raw = (width * num + den / 2) / den;
+    if raw < 0 {
+        0
+    } else if raw > MAX_HANGING_OVERHANG {
+        MAX_HANGING_OVERHANG
+    } else {
+        raw
+    }
+}
+
+/// Optical right-margin protrusion in pixels for a single trailing character
+/// measured in `font`, or `0` for characters that do not hang.
+pub fn hanging_punctuation_char_overhang(font: &BitmapFont, ch: char) -> i16 {
+    if hanging_punctuation_ratio(ch).is_none() {
+        return 0;
+    }
+    let mut encoded = [0u8; 4];
+    let width = measure_text(font, ch.encode_utf8(&mut encoded)) as i16;
+    hanging_punctuation_overhang_for_width(ch, width)
+}
+
+/// Trailing non-whitespace character and its active style for a styled line,
+/// or `None` if the line ends in an inline image or has no visible text.
+pub fn hanging_punctuation_tail(text: &str, default_style: FontStyle) -> Option<(char, FontStyle)> {
+    let mut style = default_style;
+    let mut last: Option<(char, FontStyle)> = None;
+    for piece in inline_pieces(text) {
+        match piece {
+            InlinePiece::Image(_) => {
+                last = None;
+            }
+            InlinePiece::Text(run) => {
+                let mut chars = run.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == STYLE_MARKER {
+                        if let Some(code) = chars.next() {
+                            style = style_from_marker_code(code).unwrap_or(style);
+                        }
+                        continue;
+                    }
+                    if !ch.is_ascii_whitespace() {
+                        last = Some((ch, style));
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// Optical right-margin protrusion in pixels for a styled line ending in light
+/// punctuation (`-`, `.`, `,`, closing quotes). Returns `0` if the line ends
+/// in an ordinary letter/digit or an inline image.
+pub fn hanging_punctuation_overhang(
+    text: &str,
+    settings: TypeSettings,
+    default_style: FontStyle,
+) -> i16 {
+    let Some((ch, last_style)) = hanging_punctuation_tail(text, default_style) else {
+        return 0;
+    };
+    hanging_punctuation_char_overhang(body_font(settings, last_style), ch)
+}
+
+/// Extra pixels added to gap `gap_index` of `gaps` when spreading `extra`
+/// leftover pixels evenly across a justified line using centered Bresenham
+/// accumulation. The sum across `0..gaps` equals `extra` exactly without
+/// left-biasing the remainder.
+pub const fn justified_gap_extra(extra: i16, gaps: usize, gap_index: usize) -> i16 {
+    if gaps == 0 {
+        return 0;
+    }
+    let g = gaps as i32;
+    let e = extra as i32;
+    let per_gap = e / g;
+    let rem = e % g;
+    let prev = (gap_index as i32 * rem + g / 2) / g;
+    let next = ((gap_index as i32 + 1) * rem + g / 2) / g;
+    (per_gap + (next - prev)) as i16
+}
+
 /// Draw one stored line justified to `right`: the leftover width is spread
-/// across its inter-word spaces (earlier gaps take the remainder pixels).
+/// evenly across its inter-word spaces via Bresenham distribution, with
+/// trailing light punctuation protruding optically into the right margin.
 /// Falls back to natural spacing when `justify_extra` declines.
 pub fn draw_justified_styled_line(
     fb: &mut Framebuffer,
@@ -1855,11 +2250,11 @@ pub fn draw_justified_styled_line(
     let gaps = justify_gap_count(text);
     let natural = styled_text_ink_width(text, settings, default_style);
     let space = word_space_width(settings, default_style);
-    let Some(extra) = justify_extra(x, natural, right, gaps, space) else {
+    let overhang = hanging_punctuation_overhang(text, settings, default_style);
+    let Some(extra) = justify_extra(x, natural, right + overhang, gaps, space) else {
         return draw_styled_line(fb, settings, text, x, baseline_y, default_style);
     };
-    let per_gap = extra / gaps as i16;
-    let mut remainder = extra % gaps as i16;
+    let mut gap_index = 0usize;
     let mut cursor_x = x;
     walk_styled_words(text, default_style, |step| {
         match step {
@@ -1867,16 +2262,42 @@ pub fn draw_justified_styled_line(
                 cursor_x = draw_styled_line(fb, settings, word, cursor_x, baseline_y, style);
             }
             StyledWordStep::Gap(style) => {
-                cursor_x += measure_text(body_font(settings, style), " ") as i16 + per_gap;
-                if remainder > 0 {
-                    cursor_x += 1;
-                    remainder -= 1;
-                }
+                cursor_x += measure_text(body_font(settings, style), " ") as i16
+                    + justified_gap_extra(extra, gaps, gap_index);
+                gap_index += 1;
             }
         }
         true
     });
     cursor_x
+}
+
+pub fn draw_right_wrapped_literata(
+    fb: &mut Framebuffer,
+    font: &'static BitmapFont,
+    text: &str,
+    left: i16,
+    mut baseline_y: i16,
+    max_x: i16,
+    line_advance: i16,
+) -> i16 {
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    while let Some((line_start, line_end, next_cursor)) =
+        next_wrapped_line(text, cursor, font, left, max_x)
+    {
+        let line = &text[line_start..line_end];
+        let width = text_ink_width(font, line).min(max_x - left);
+        let x = (max_x - width).max(left);
+        draw_text(fb, font, line, x, baseline_y, false);
+        baseline_y += line_advance;
+        cursor = next_cursor;
+        if cursor >= bytes.len() {
+            break;
+        }
+    }
+
+    baseline_y
 }
 
 pub fn draw_centered_wrapped_literata(
@@ -2000,9 +2421,14 @@ fn draw_justified_line(
     }
 
     let text_width = text_ink_width(font, line);
-    let extra = (max_x - x - READER_WRAP_SAFETY - text_width).max(0);
-    let extra_per_gap = extra / gap_count as i16;
-    let mut remainder = extra % gap_count as i16;
+    let overhang = line
+        .trim_end()
+        .chars()
+        .next_back()
+        .map(|ch| hanging_punctuation_char_overhang(font, ch))
+        .unwrap_or(0);
+    let extra = (max_x + overhang - x - READER_WRAP_SAFETY - text_width).max(0);
+    let mut gap_index = 0usize;
     let mut cursor_x = x;
     let mut word_start = None;
 
@@ -2012,11 +2438,9 @@ fn draw_justified_line(
                 let word = &line[start..index];
                 cursor_x = draw_text(fb, font, word, cursor_x, baseline_y, false);
             }
-            let mut gap = measure_text(font, " ") as i16 + extra_per_gap;
-            if remainder > 0 {
-                gap += 1;
-                remainder -= 1;
-            }
+            let gap =
+                measure_text(font, " ") as i16 + justified_gap_extra(extra, gap_count, gap_index);
+            gap_index += 1;
             cursor_x += gap;
         } else if word_start.is_none() {
             word_start = Some(index);
@@ -3193,6 +3617,7 @@ mod tests {
                             weight: weights[k],
                             family: families[l],
                             alignment: Alignment::Justified,
+                            margins: Margins::Narrow,
                         };
                         l += 1;
                     }
@@ -3265,38 +3690,55 @@ mod tests {
 
     #[test]
     fn layout_configs_are_distinct_per_type_settings_and_page_box() {
-        let mut seen = [0u16; 4 * ALL_SETTINGS.len()];
+        let mut seen = [0u16; 12 * ALL_SETTINGS.len()];
         let mut index = 0;
         for portrait in [false, true] {
             for alignment in [Alignment::Justified, Alignment::Left] {
-                for settings in ALL_SETTINGS.iter() {
-                    let settings = TypeSettings {
-                        alignment,
-                        ..*settings
-                    };
-                    let config = reader_layout_config(settings, portrait);
-                    assert!(
-                        !seen[..index].contains(&config),
-                        "duplicate layout config {config} for {settings:?} portrait={portrait}"
-                    );
-                    seen[index] = config;
-                    index += 1;
+                for margins in [Margins::Narrow, Margins::Book, Margins::Wide] {
+                    for settings in ALL_SETTINGS.iter() {
+                        let settings = TypeSettings {
+                            alignment,
+                            margins,
+                            ..*settings
+                        };
+                        let config = reader_layout_config(settings, portrait);
+                        assert!(
+                            !seen[..index].contains(&config),
+                            "duplicate layout config {config} for {settings:?} portrait={portrait}"
+                        );
+                        seen[index] = config;
+                        index += 1;
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn justified_layout_configs_predate_the_alignment_setting() {
-        // Caches built before the setting existed carry these configs; a
-        // justified reader must keep reading them without a rebuild.
-        let config = reader_layout_config(TypeSettings::DEFAULT, false);
-        assert_eq!(config & 0x8000, 0);
-        let left = TypeSettings {
-            alignment: Alignment::Left,
-            ..TypeSettings::DEFAULT
-        };
-        assert_eq!(reader_layout_config(left, false), config | 0x8000);
+    fn spacing_only_changes_stay_in_low_two_bits_of_layout_config() {
+        for margins in [Margins::Narrow, Margins::Book, Margins::Wide] {
+            let base = TypeSettings {
+                margins,
+                spacing: LineSpacing::Compact,
+                ..TypeSettings::DEFAULT
+            };
+            let normal = TypeSettings {
+                spacing: LineSpacing::Normal,
+                ..base
+            };
+            let relaxed = TypeSettings {
+                spacing: LineSpacing::Relaxed,
+                ..base
+            };
+            assert_eq!(
+                reader_layout_config(base, false) & !0b11,
+                reader_layout_config(normal, false) & !0b11
+            );
+            assert_eq!(
+                reader_layout_config(base, false) & !0b11,
+                reader_layout_config(relaxed, false) & !0b11
+            );
+        }
     }
 
     #[test]
@@ -3307,6 +3749,7 @@ mod tests {
         };
         assert_eq!(effective_align(TextAlign::Justify, left), TextAlign::Left);
         assert_eq!(effective_align(TextAlign::Center, left), TextAlign::Center);
+        assert_eq!(effective_align(TextAlign::Right, left), TextAlign::Right);
         assert_eq!(effective_align(TextAlign::Left, left), TextAlign::Left);
         assert_eq!(
             effective_align(TextAlign::Justify, TypeSettings::DEFAULT),
@@ -3655,6 +4098,11 @@ mod tests {
                     .min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
+            TextAlign::Right => {
+                let width = styled_text_ink_width(&marked, settings, FontStyle::Regular)
+                    .min(page_box.right - page_box.left);
+                (page_box.right - width).max(page_box.left)
+            }
             TextAlign::Left | TextAlign::Justify => {
                 page_box.x_for(TextRole::Body) + block_first_line_indent(source, 0)
             }
@@ -3827,5 +4275,387 @@ mod tests {
             }
         }
         assert_eq!(wrong, 10, "five cases open plain before emphasis");
+    }
+
+    struct VecBlocks {
+        blocks: std::vec::Vec<(BlockRecord, std::string::String, FontStyle, bool, bool)>,
+        settings: TypeSettings,
+        portrait: bool,
+    }
+
+    impl VecBlocks {
+        fn new(settings: TypeSettings) -> Self {
+            Self {
+                blocks: std::vec::Vec::new(),
+                settings,
+                portrait: false,
+            }
+        }
+
+        fn push(
+            &mut self,
+            role: TextRole,
+            align: TextAlign,
+            text: &str,
+            paragraph_start: bool,
+            paragraph_end: bool,
+        ) {
+            self.blocks.push((
+                BlockRecord {
+                    text_offset: 0,
+                    text_len: text.len() as u16,
+                    role,
+                    style: proto::text::FontStyle::Regular,
+                    align,
+                    line_count: 1,
+                    image_height: 0,
+                },
+                text.to_string(),
+                FontStyle::Regular,
+                paragraph_start,
+                paragraph_end,
+            ));
+        }
+
+        fn push_image(&mut self, height: u16) {
+            self.blocks.push((
+                BlockRecord {
+                    text_offset: 0,
+                    text_len: 0,
+                    role: TextRole::Body,
+                    style: proto::text::FontStyle::Regular,
+                    align: TextAlign::Center,
+                    line_count: 1,
+                    image_height: height,
+                },
+                std::string::String::new(),
+                FontStyle::Regular,
+                true,
+                true,
+            ));
+        }
+    }
+
+    impl ReadingBlocks for VecBlocks {
+        fn block_count(&self) -> usize {
+            self.blocks.len()
+        }
+
+        fn block(&self, index: usize) -> Option<BlockRecord> {
+            self.blocks.get(index).map(|b| b.0)
+        }
+
+        fn block_text(&self, index: usize) -> &str {
+            self.blocks.get(index).map_or("", |b| b.1.as_str())
+        }
+
+        fn block_style(&self, index: usize) -> FontStyle {
+            self.blocks.get(index).map_or(FontStyle::Regular, |b| b.2)
+        }
+
+        fn page_break_before(&self, _index: usize) -> bool {
+            false
+        }
+
+        fn paragraph_start(&self, index: usize) -> bool {
+            self.blocks.get(index).map_or(false, |b| b.3)
+        }
+
+        fn paragraph_end(&self, index: usize) -> bool {
+            self.blocks.get(index).map_or(true, |b| b.4)
+        }
+
+        fn type_settings(&self) -> TypeSettings {
+            self.settings
+        }
+
+        fn page_box(&self) -> PageBox {
+            PageBox::for_layout(self.portrait, self.settings.margins)
+        }
+    }
+
+    #[test]
+    fn widow_and_orphan_control_avoids_stranded_single_lines() {
+        // Fill a page with 1-line paragraphs up to 1 slot remaining, then start
+        // a 3-line paragraph: the orphan first line must move to page 2.
+        let mut src = VecBlocks::new(TypeSettings::DEFAULT);
+        let page_box = src.page_box();
+        let line_h = line_advance(TypeSettings::DEFAULT, TextRole::Body);
+        let para_gap = paragraph_gap(TextRole::Body);
+        // Fill with a single multi-line paragraph so exactly 1 body line fits at bottom.
+        let room = page_box.bottom - page_box.top;
+        let full_lines = (room / line_h) as usize;
+        let first_para_lines = full_lines - 1;
+        for i in 0..first_para_lines {
+            src.push(
+                TextRole::Body,
+                TextAlign::Left,
+                "filler line",
+                i == 0,
+                i + 1 == first_para_lines,
+            );
+        }
+        // Now a 3-line paragraph: line 0 would be an orphan on page 0.
+        let orphan_idx = src.block_count();
+        src.push(TextRole::Body, TextAlign::Left, "p2 line 0", true, false);
+        src.push(TextRole::Body, TextAlign::Left, "p2 line 1", false, false);
+        src.push(TextRole::Body, TextAlign::Left, "p2 line 2", false, true);
+        let mut cursor = PageCursor::new();
+        let p0 = cursor.next_page(&src).unwrap();
+        let p1 = cursor.next_page(&src).unwrap();
+        assert_eq!(
+            usize::from(p0.first_block) + usize::from(p0.block_count),
+            orphan_idx,
+            "orphan first line should be pulled onto page 1"
+        );
+        assert_eq!(usize::from(p1.first_block), orphan_idx);
+        assert_eq!(usize::from(p1.block_count), 3);
+
+        // Now test widow control: a single paragraph with (full_lines + 1) lines
+        // leaves a 1-line widow on page 1; page 0 should yield its last line so
+        // page 1 receives 2 lines.
+        let _ = para_gap;
+        let mut widow_src = VecBlocks::new(TypeSettings::DEFAULT);
+        let total = full_lines + 1;
+        for i in 0..total {
+            widow_src.push(
+                TextRole::Body,
+                TextAlign::Left,
+                "widow line",
+                i == 0,
+                i + 1 == total,
+            );
+        }
+        let mut cursor = PageCursor::new();
+        let wp0 = cursor.next_page(&widow_src).unwrap();
+        let wp1 = cursor.next_page(&widow_src).unwrap();
+        assert_eq!(
+            usize::from(wp1.block_count),
+            2,
+            "widow control should pull 1 line onto page 1 (got p0={}, p1={})",
+            wp0.block_count,
+            wp1.block_count
+        );
+    }
+
+    #[test]
+    fn keep_with_next_pulls_headings_and_image_captions_together() {
+        let mut src = VecBlocks::new(TypeSettings::DEFAULT);
+        let page_box = src.page_box();
+        let line_h = line_advance(TypeSettings::DEFAULT, TextRole::Body);
+        let h2_h = line_advance(TypeSettings::DEFAULT, TextRole::Heading2)
+            + paragraph_gap(TextRole::Heading2);
+        let room = page_box.bottom - page_box.top;
+        // Fill enough body lines that Heading2 fits at bottom, but body after does not.
+        let body_lines = ((room - h2_h - 8) / line_h) as usize;
+        for i in 0..body_lines {
+            src.push(
+                TextRole::Body,
+                TextAlign::Left,
+                "body",
+                i == 0,
+                i + 1 == body_lines,
+            );
+        }
+        let heading_idx = src.block_count();
+        src.push(
+            TextRole::Heading2,
+            TextAlign::Center,
+            "Section II",
+            true,
+            true,
+        );
+        src.push(TextRole::Body, TextAlign::Left, "Opening line.", true, true);
+
+        let mut cursor = PageCursor::new();
+        let p0 = cursor.next_page(&src).unwrap();
+        let p1 = cursor.next_page(&src).unwrap();
+        assert_eq!(usize::from(p1.first_block), heading_idx);
+        assert_eq!(usize::from(p1.block_count), 2);
+        assert_eq!(usize::from(p0.block_count), heading_idx);
+
+        // Image + 1-line caption at bottom of page must stay together on next page.
+        let mut img_src = VecBlocks::new(TypeSettings::DEFAULT);
+        let img_h = 120u16;
+        let fill_room = room - (img_h as i16 + paragraph_gap(TextRole::Body)) - 10;
+        let img_fill = (fill_room / line_h).max(2) as usize;
+        for i in 0..img_fill {
+            img_src.push(
+                TextRole::Body,
+                TextAlign::Left,
+                "body",
+                i == 0,
+                i + 1 == img_fill,
+            );
+        }
+        let image_idx = img_src.block_count();
+        img_src.push_image(img_h);
+        img_src.push(
+            TextRole::Body,
+            TextAlign::Center,
+            "Figure 1: Map.",
+            true,
+            true,
+        );
+        let mut cursor = PageCursor::new();
+        let ip0 = cursor.next_page(&img_src).unwrap();
+        let ip1 = cursor.next_page(&img_src).unwrap();
+        assert_eq!(usize::from(ip1.first_block), image_idx);
+        assert_eq!(usize::from(ip1.block_count), 2);
+        assert_eq!(usize::from(ip0.block_count), image_idx);
+    }
+
+    #[test]
+    fn flush_left_opening_paragraphs_follow_headings_breaks_and_blockquotes() {
+        let mut src = VecBlocks::new(TypeSettings::DEFAULT);
+        src.push(
+            TextRole::Heading1,
+            TextAlign::Center,
+            "Chapter I",
+            true,
+            true,
+        );
+        src.push(
+            TextRole::Body,
+            TextAlign::Justify,
+            "First after heading.",
+            true,
+            true,
+        );
+        src.push(
+            TextRole::Body,
+            TextAlign::Justify,
+            "Second continuing.",
+            true,
+            true,
+        );
+        src.push(TextRole::Body, TextAlign::Center, "* * *", true, true);
+        src.push(
+            TextRole::Body,
+            TextAlign::Justify,
+            "First after break.",
+            true,
+            true,
+        );
+        src.push(
+            TextRole::BlockQuote,
+            TextAlign::Left,
+            "Quoted words.",
+            true,
+            true,
+        );
+        src.push(
+            TextRole::Body,
+            TextAlign::Justify,
+            "First after quote.",
+            true,
+            true,
+        );
+        src.push(
+            TextRole::Body,
+            TextAlign::Justify,
+            "Normal indented.",
+            true,
+            true,
+        );
+
+        let indent = paragraph_indent(TypeSettings::DEFAULT.size);
+        assert!(indent > 0);
+        assert_eq!(block_first_line_indent(&src, 1), 0);
+        assert_eq!(block_first_line_indent(&src, 2), indent);
+        assert_eq!(block_first_line_indent(&src, 4), 0);
+        assert_eq!(block_first_line_indent(&src, 6), 0);
+        assert_eq!(block_first_line_indent(&src, 7), indent);
+    }
+
+    #[test]
+    fn bresenham_justified_gap_extra_sums_exactly_and_distributes_evenly() {
+        for gaps in 1..=12usize {
+            for extra in 0..=40i16 {
+                let slots: std::vec::Vec<i16> = (0..gaps)
+                    .map(|idx| justified_gap_extra(extra, gaps, idx))
+                    .collect();
+                let sum: i16 = slots.iter().sum();
+                assert_eq!(sum, extra, "gaps={gaps} extra={extra}: {slots:?}");
+                let min = *slots.iter().min().unwrap();
+                let max = *slots.iter().max().unwrap();
+                assert!(
+                    max - min <= 1,
+                    "gaps={gaps} extra={extra} must differ by at most 1px: {slots:?}"
+                );
+            }
+        }
+        // Single remainder pixel across 5 gaps goes to center gap (index 2), not gap 0.
+        assert_eq!(justified_gap_extra(1, 5, 0), 0);
+        assert_eq!(justified_gap_extra(1, 5, 2), 1);
+    }
+
+    #[test]
+    fn hanging_punctuation_overhang_protrudes_light_marks_only() {
+        let settings = TypeSettings::DEFAULT;
+        assert!(hanging_punctuation_overhang("word-", settings, FontStyle::Regular) > 0);
+        assert!(hanging_punctuation_overhang("sentence.", settings, FontStyle::Regular) > 0);
+        assert!(hanging_punctuation_overhang("clause,", settings, FontStyle::Regular) > 0);
+        assert!(hanging_punctuation_overhang("said\u{201D}", settings, FontStyle::Regular) > 0);
+        assert!(
+            hanging_punctuation_overhang("end.", settings, FontStyle::Regular)
+                <= MAX_HANGING_OVERHANG
+        );
+        assert_eq!(
+            hanging_punctuation_overhang("plain", settings, FontStyle::Regular),
+            0
+        );
+        assert_eq!(
+            hanging_punctuation_overhang("123", settings, FontStyle::Regular),
+            0
+        );
+    }
+
+    #[test]
+    fn page_box_for_layout_narrows_measure_for_book_and_wide_margins() {
+        for portrait in [false, true] {
+            let narrow = PageBox::for_layout(portrait, Margins::Narrow);
+            let book = PageBox::for_layout(portrait, Margins::Book);
+            let wide = PageBox::for_layout(portrait, Margins::Wide);
+            assert_eq!(narrow, PageBox::for_portrait(portrait));
+            assert!(narrow.left < book.left && book.left < wide.left);
+            assert!(narrow.right > book.right && book.right > wide.right);
+            assert_eq!(narrow.frame_box(), book.frame_box());
+            assert_eq!(book.frame_box(), wide.frame_box());
+        }
+    }
+
+    #[test]
+    fn text_align_right_draws_flush_with_right_margin() {
+        let mut src = VecBlocks::new(TypeSettings::DEFAULT);
+        src.push(TextRole::Body, TextAlign::Right, "Right", true, true);
+        let mut fb_right = Framebuffer::new();
+        fb_right.set_frame(FbFrame::Landscape);
+        fb_right.clear(true);
+        let page = PageRecord {
+            first_block: 0,
+            block_count: 1,
+        };
+        draw_reading_page_body(&mut fb_right, &src, page, |_, _| {});
+        // Find rightmost inked x pixel; must sit near page_box.right.
+        let page_box = src.page_box();
+        let w = fb_right.frame_width();
+        let h = fb_right.frame_height();
+        let mut max_x = 0usize;
+        let mut min_x = w;
+        for y in 0..h {
+            for x in 0..w {
+                if !fb_right.pixel(x, y) {
+                    max_x = max_x.max(x);
+                    min_x = min_x.min(x);
+                }
+            }
+        }
+        assert!(min_x > (page_box.left + page_box.right) as usize / 2);
+        assert!(
+            max_x <= page_box.right as usize + 2 && max_x >= (page_box.right - 6) as usize,
+            "expected right edge near {}, got {max_x}",
+            page_box.right
+        );
     }
 }

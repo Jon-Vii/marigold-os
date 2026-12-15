@@ -1,10 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, TypeSettings};
+use display::font::{
+    Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins, TypeSettings,
+};
 use display::{epd::RefreshMode, Rect};
 
-pub const SETTINGS_ITEMS: u8 = 9;
+pub const SETTINGS_ITEMS: u8 = 10;
 /// The last Settings row opens the firmware picker instead of cycling a value.
 const FIRMWARE_UPDATE_ROW: u16 = SETTINGS_ITEMS as u16 - 1;
 pub const MAX_SD_CHAPTERS: usize = 128;
@@ -233,6 +235,7 @@ impl RefreshPlanner {
             || request.font_weight != last.font_weight
             || request.font_family != last.font_family
             || request.alignment != last.alignment
+            || request.margins != last.margins
         {
             return RefreshMode::FastClean;
         }
@@ -323,6 +326,7 @@ pub struct RenderRequest {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
+    pub margins: Margins,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
     pub nav_raw: u16,
@@ -348,6 +352,7 @@ impl RenderRequest {
             weight: self.font_weight,
             family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
         }
     }
 
@@ -735,6 +740,7 @@ pub enum LibraryEvent {
         font_family: u8,
         front_buttons: u8,
         alignment: u8,
+        margins: u8,
     },
 }
 
@@ -846,6 +852,7 @@ pub struct PersistedAppState {
     pub font_family: u8,
     pub front_buttons: u8,
     pub alignment: u8,
+    pub margins: u8,
     pub source_hash: u32,
     pub source_size: u32,
 }
@@ -880,6 +887,7 @@ pub struct ReaderState {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
+    pub margins: Margins,
     pub custom_font_available: bool,
     pub last_button: Option<Button>,
     pub aux_raw: u16,
@@ -924,6 +932,7 @@ impl ReaderState {
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
             alignment: Alignment::Justified,
+            margins: Margins::Narrow,
             custom_font_available: false,
             last_button: None,
             aux_raw: 0,
@@ -1382,6 +1391,7 @@ impl ReaderState {
                 font_family,
                 front_buttons,
                 alignment,
+                margins,
             } => {
                 self.book_id = book_id;
                 self.chapter = chapter;
@@ -1437,6 +1447,9 @@ impl ReaderState {
                 }
                 if let Some(alignment) = Alignment::from_u8(alignment) {
                     self.alignment = alignment;
+                }
+                if let Some(margins) = Margins::from_u8(margins) {
+                    self.margins = margins;
                 }
                 self.dirty = Rect::FULL;
             }
@@ -1508,6 +1521,7 @@ impl ReaderState {
             font_weight: self.font_weight,
             font_family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
             last_button: self.last_button,
             aux_raw: self.aux_raw,
             nav_raw: self.nav_raw,
@@ -1580,6 +1594,7 @@ impl ReaderState {
             font_family: self.font_family as u8,
             front_buttons: self.front_buttons as u8,
             alignment: self.alignment as u8,
+            margins: self.margins as u8,
             source_hash: 0,
             source_size: 0,
         }
@@ -1592,6 +1607,7 @@ impl ReaderState {
             weight: self.font_weight,
             family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
         }
     }
 
@@ -1796,13 +1812,20 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
             };
         }
         5 => {
+            state.margins = match state.margins {
+                Margins::Narrow => Margins::Book,
+                Margins::Book => Margins::Wide,
+                Margins::Wide => Margins::Narrow,
+            };
+        }
+        6 => {
             state.refresh_policy = match state.refresh_policy {
                 RefreshPolicy::FastOnly => RefreshPolicy::FullOnWake,
                 RefreshPolicy::FullOnWake => RefreshPolicy::FullEveryTen,
                 RefreshPolicy::FullEveryTen => RefreshPolicy::FastOnly,
             };
         }
-        6 => {
+        7 => {
             // Three holds are offered: the two landscapes and the one
             // portrait (front buttons below the screen). The buttons-above
             // portrait variant stays in the enum for the persistence format
@@ -1815,7 +1838,7 @@ fn apply_setting(mut state: ReaderState) -> ReaderState {
                 _ => DisplayOrientation::LandscapeButtonsBottom,
             };
         }
-        7 => {
+        8 => {
             state.front_buttons = match state.front_buttons {
                 FrontButtons::PagesRight => FrontButtons::PagesLeft,
                 FrontButtons::PagesLeft => FrontButtons::PagesRight,
@@ -2608,6 +2631,7 @@ mod tests {
                 font_family: FontFamily::Literata as u8,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.book_id, ReaderSource::sd(2).book_id());
@@ -2640,6 +2664,7 @@ mod tests {
             font_family: FontFamily::Literata as u8,
             front_buttons: FrontButtons::PagesRight as u8,
             alignment: 0,
+            margins: 0,
         };
         let woken = ReaderState::boot_into_reading().apply_library_event(CTX, restored);
         assert_eq!(woken.view, AppView::Reading);
@@ -2671,6 +2696,7 @@ mod tests {
                 font_family: 0,
                 front_buttons: 0,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(builtin.view, AppView::Home);
@@ -2695,6 +2721,7 @@ mod tests {
                 font_family: FontFamily::Literata as u8,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.selection, home_selection);
@@ -2717,7 +2744,7 @@ mod tests {
     #[test]
     fn settings_change_key_cycles_refresh_policy() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 5;
+        state.selection = 6;
         let state = press(state, Button::Confirm);
         assert_eq!(state.refresh_policy, RefreshPolicy::FullOnWake);
         let state = press(state, Button::Confirm);
@@ -2764,10 +2791,21 @@ mod tests {
 
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 5);
+        assert_eq!(state.margins, Margins::Narrow);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Book);
+        assert_eq!(state.type_settings().margins, Margins::Book);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Wide);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Narrow);
+
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 6);
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 7);
+        let state = press(state, Button::Next);
+        assert_eq!(state.selection, 8);
         let state = press(state, Button::Next);
         assert_eq!(state.selection, FIRMWARE_UPDATE_ROW);
         let state = press(state, Button::Next);
@@ -2777,7 +2815,7 @@ mod tests {
     #[test]
     fn settings_change_key_toggles_front_buttons() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 7;
+        state.selection = 8;
 
         let state = press(state, Button::Confirm);
         assert_eq!(state.front_buttons, FrontButtons::PagesLeft);
@@ -2839,7 +2877,7 @@ mod tests {
     #[test]
     fn settings_change_key_cycles_the_three_offered_orientations() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state.selection = 6;
+        state.selection = 7;
 
         let state = press(state, Button::Confirm);
         assert_eq!(state.orientation, DisplayOrientation::LandscapeButtonsTop);
@@ -2941,6 +2979,7 @@ mod tests {
                 font_family: FontFamily::Literata as u8,
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: Alignment::Left as u8,
+                margins: Margins::Wide as u8,
             },
         );
         assert_eq!(state.book_id, 2);
@@ -2951,6 +2990,8 @@ mod tests {
         assert_eq!(state.font_size, FontSize::Large);
         assert_eq!(state.line_spacing, LineSpacing::Compact);
         assert_eq!(state.alignment, Alignment::Left);
+        assert_eq!(state.margins, Margins::Wide);
+        assert_eq!(state.persisted().margins, Margins::Wide as u8);
     }
 
     #[test]
@@ -2962,6 +3003,16 @@ mod tests {
         planner.record_render(request, RefreshMode::Full);
 
         state.font_size = FontSize::Large;
+        assert_eq!(
+            planner.mode_for(state.render_request(RenderKind::Page)),
+            RefreshMode::FastClean
+        );
+        planner.record_render(
+            state.render_request(RenderKind::Page),
+            RefreshMode::FastClean,
+        );
+
+        state.margins = Margins::Book;
         assert_eq!(
             planner.mode_for(state.render_request(RenderKind::Page)),
             RefreshMode::FastClean
@@ -3214,6 +3265,7 @@ mod tests {
             font_family: 0,
             front_buttons: 0,
             alignment: 0,
+            margins: 0,
             source_hash: 0,
             source_size: 0,
         };

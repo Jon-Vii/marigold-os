@@ -1871,3 +1871,69 @@ fn the_book_index_remembers_whether_the_book_has_images() {
         assert!(!loaded.book_has_images());
     }
 }
+
+#[test]
+fn v5_state_generation_file_upgrades_cleanly_to_v6() {
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+    root.make_dir_in_dir(proto::cache::CACHE_ROOT_DIR).unwrap();
+    let xteink = root.open_dir(proto::cache::CACHE_ROOT_DIR).unwrap();
+
+    // Synthesize a durable V5 STATEA.BIN (36-byte payload + 13-byte envelope).
+    let mut v5 = [0u8; 36];
+    v5[..4].copy_from_slice(&0x5834_4F53u32.to_le_bytes());
+    v5[4] = 5;
+    v5[5] = 0; // shell_orientation
+    v5[6] = 2; // reading_orientation (PortraitLeft)
+    v5[7] = 1; // refresh_policy (FullOnWake)
+    v5[8..12].copy_from_slice(&42u32.to_le_bytes()); // book_id
+    v5[12..14].copy_from_slice(&3u16.to_le_bytes()); // chapter
+    v5[14..18].copy_from_slice(&17u32.to_le_bytes()); // screen
+    v5[18..22].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // source_hash
+    v5[22..26].copy_from_slice(&9876u32.to_le_bytes()); // source_size
+    v5[26] = 2; // font_size (Large)
+    v5[27] = 1; // line_spacing (Normal)
+    v5[28] = 1; // font_weight (Heavy)
+    v5[29] = 1; // font_family (Merriweather)
+    v5[30] = 1; // front_buttons (PagesLeft)
+    v5[31] = 1; // alignment (Left)
+    let inner_crc = v5[..32].iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    v5[32..36].copy_from_slice(&inner_crc.to_le_bytes());
+
+    let mut durable = [0u8; 36 + 13];
+    durable[..4].copy_from_slice(b"MGST");
+    durable[4] = 1; // DURABLE_VERSION
+    durable[5..9].copy_from_slice(&5u32.to_le_bytes()); // generation 5
+    durable[9..45].copy_from_slice(&v5);
+    let outer_crc = durable[..45].iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    durable[45..49].copy_from_slice(&outer_crc.to_le_bytes());
+    {
+        let file = xteink
+            .open_file_in_dir(
+                "STATEA.BIN",
+                embedded_sdmmc::Mode::ReadWriteCreateOrTruncate,
+            )
+            .unwrap();
+        file.write(&durable).unwrap();
+    }
+
+    let restored = reader_cache_files::read_state_file(&root).expect("v5 state restores");
+    assert_eq!(restored.book_id, 42);
+    assert_eq!(restored.screen, 17);
+    assert_eq!(restored.refresh_policy, 1);
+    assert_eq!(restored.alignment, 1);
+    assert_eq!(restored.margins, 0);
+
+    let mut upgraded = restored;
+    upgraded.margins = 2;
+    reader_cache_files::write_state_file(&root, upgraded).expect("v6 state writes");
+    let reloaded = reader_cache_files::read_state_file(&root).expect("v6 state reads back");
+    assert_eq!(reloaded, upgraded);
+}
