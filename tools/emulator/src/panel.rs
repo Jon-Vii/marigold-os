@@ -15,7 +15,6 @@ pub struct PanelModel {
     bw_ram: [u8; FB_BYTES],
     red_ram: [u8; FB_BYTES],
     deep_sleep: bool,
-    booster_on: bool,
     initialized: bool,
     x_range: [u8; 4],
     y_range: [u8; 4],
@@ -33,7 +32,6 @@ impl PanelModel {
             bw_ram: [0xFF; FB_BYTES],
             red_ram: [0xFF; FB_BYTES],
             deep_sleep: false,
-            booster_on: false,
             initialized: false,
             x_range: [0; 4],
             y_range: [0; 4],
@@ -137,7 +135,7 @@ impl PanelModel {
         )?;
         self.command(
             CMD_DISPLAY_UPDATE_CTRL2,
-            &[display::epd::update_control_2(mode, self.booster_on, false)],
+            &[display::epd::update_control_2(mode, true, false)],
         )?;
         self.command(CMD_MASTER_ACTIVATION, &[])?;
         if mode == RefreshMode::FastClean {
@@ -148,28 +146,8 @@ impl PanelModel {
             )?;
             self.command(CMD_MASTER_ACTIVATION, &[])?;
         }
-        self.booster_on = true;
         self.last_refresh = Some(mode);
         self.history.push(format!("refresh {mode:?}"));
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn power_down_idle(&mut self) -> Result<(), String> {
-        if !self.booster_on {
-            return Ok(());
-        }
-        self.command(
-            CMD_DISPLAY_UPDATE_CTRL2,
-            &[display::epd::update_control_2(
-                RefreshMode::PowerDown,
-                true,
-                false,
-            )],
-        )?;
-        self.command(CMD_MASTER_ACTIVATION, &[])?;
-        self.booster_on = false;
-        self.history.push("power_down_idle".into());
         Ok(())
     }
 
@@ -184,14 +162,8 @@ impl PanelModel {
         )?;
         self.command(CMD_MASTER_ACTIVATION, &[])?;
         self.command(CMD_DEEP_SLEEP, &[0x01])?;
-        self.booster_on = false;
         self.history.push(HISTORY_DEEP_SLEEP.into());
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn is_booster_on(&self) -> bool {
-        self.booster_on
     }
 
     pub fn last_refresh(&self) -> Option<RefreshMode> {
@@ -237,7 +209,6 @@ impl PanelModel {
 
     fn reset(&mut self) {
         self.deep_sleep = false;
-        self.booster_on = false;
         self.initialized = false;
         self.history.push(HISTORY_RESET.into());
     }
@@ -302,41 +273,5 @@ mod tests {
         panel.init_sequence().unwrap();
         panel.deep_sleep().unwrap();
         assert!(panel.write_framebuffer_bw(&Framebuffer::new()).is_err());
-    }
-
-    #[test]
-    fn idle_power_down_preserves_ram_and_re_enables_booster_on_next_refresh() {
-        let mut panel = PanelModel::new();
-        panel.init_sequence().unwrap();
-        assert!(!panel.is_booster_on());
-
-        let mut bw = Framebuffer::new();
-        bw.clear(false);
-        let mut red = Framebuffer::new();
-        red.clear(true);
-        panel.write_framebuffer_bw(&bw).unwrap();
-        panel.write_framebuffer_red(&red).unwrap();
-        panel.refresh(RefreshMode::Full).unwrap();
-        assert!(panel.is_booster_on());
-        assert_eq!(panel.update_ctrl2, 0xF4);
-
-        let bw_before = panel.bw_ram;
-        let red_before = panel.red_ram;
-        panel.power_down_idle().unwrap();
-        assert!(!panel.is_booster_on());
-        assert!(!panel.is_deep_sleep());
-        assert_eq!(panel.update_ctrl2, 0x03);
-        assert_eq!(panel.bw_ram, bw_before);
-        assert_eq!(panel.red_ram, red_before);
-
-        // RAM stays writable and next Fast refresh re-enables clock+analog (0xC0).
-        panel.write_framebuffer_bw(&red).unwrap();
-        panel.refresh(RefreshMode::Fast).unwrap();
-        assert!(panel.is_booster_on());
-        assert_eq!(panel.update_ctrl2, 0xFC);
-
-        // A back-to-back Fast refresh while warm omits 0xC0.
-        panel.refresh(RefreshMode::Fast).unwrap();
-        assert_eq!(panel.update_ctrl2, 0x1C);
     }
 }

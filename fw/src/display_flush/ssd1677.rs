@@ -14,16 +14,6 @@ use display::epd::{
 use display::fb::Framebuffer;
 use display::{Rect, BAND_BYTES, BAND_ROWS, HEIGHT};
 use embassy_time::Instant;
-use portable_atomic::{AtomicBool, Ordering};
-
-/// Mirrors the SSD1677 analog booster / clock state. Powered on by any
-/// refresh; powered off by [`init_panel`], [`power_down_idle`], and
-/// [`sleep_panel`]. Single writer (the display task).
-static BOOSTER_ON: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn booster_on() -> bool {
-    BOOSTER_ON.load(Ordering::Relaxed)
-}
 
 pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
     for op in INIT_SEQUENCE {
@@ -35,7 +25,6 @@ pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
             }
         }
     }
-    BOOSTER_ON.store(false, Ordering::Relaxed);
     Ok(())
 }
 
@@ -164,8 +153,7 @@ async fn refresh(
     } else {
         None
     };
-    let effective_screen_on = screen_on && BOOSTER_ON.load(Ordering::Relaxed);
-    let mut sequence = update_control_2(mode, effective_screen_on, false);
+    let mut sequence = update_control_2(mode, screen_on, false);
     if let Some(frames) = quick_frames {
         epd.command(CMD_WRITE_LUT, &quick_turn_lut(frames)).await?;
         epd.command(CMD_GATE_VOLTAGE, &[FAST_GATE_VOLTAGE]).await?;
@@ -190,7 +178,7 @@ async fn refresh(
         "bench: refresh mode={:?} busy_ms={} screen_on={} quick_frames={} ctrl2={:#04x}",
         mode,
         elapsed.as_millis(),
-        effective_screen_on,
+        screen_on,
         quick_frames.unwrap_or(0),
         sequence,
     );
@@ -203,7 +191,6 @@ async fn refresh(
         epd.command(CMD_MASTER_ACTIVATION, &[]).await?;
         epd.wait_ready().await?;
     }
-    BOOSTER_ON.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -218,32 +205,6 @@ pub(crate) async fn prestage_previous(
     write_ram(epd, CMD_WRITE_RAM_RED, fb, tx_band).await
 }
 
-/// Power down the SSD1677 clock and analog charge pump / booster while the
-/// reader rests on a page, WITHOUT entering deep sleep. BW RAM (including any
-/// staged next page) and RED RAM (the previous frame) stay intact, and the
-/// next refresh re-enables clock + analog via `0xC0` in `CTRL2`.
-pub(crate) async fn power_down_idle(epd: &mut Epd) -> Result<(), PanelError> {
-    if !BOOSTER_ON.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let start = Instant::now();
-    // Clear first so an error still forces the next refresh to re-enable 0xC0.
-    BOOSTER_ON.store(false, Ordering::Relaxed);
-    epd.command(
-        CMD_DISPLAY_UPDATE_CTRL2,
-        &[update_control_2(RefreshMode::PowerDown, true, false)],
-    )
-    .await?;
-    epd.command(CMD_MASTER_ACTIVATION, &[]).await?;
-    epd.wait_ready().await?;
-    esp_println::println!(
-        "bench: panel_idle_power_down busy_ms={} t_ms={}",
-        start.elapsed().as_millis(),
-        Instant::now().as_millis(),
-    );
-    Ok(())
-}
-
 pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
     let start = Instant::now();
     esp_println::println!("display: sleep start");
@@ -251,7 +212,6 @@ pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
         "bench: sleep phase=power_down_start t_ms={}",
         start.as_millis()
     );
-    BOOSTER_ON.store(false, Ordering::Relaxed);
     epd.command(
         CMD_DISPLAY_UPDATE_CTRL2,
         &[update_control_2(RefreshMode::PowerDown, true, false)],

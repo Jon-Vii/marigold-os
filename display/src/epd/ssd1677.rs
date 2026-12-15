@@ -266,15 +266,4 @@ mod tests {
         assert_eq!(quick_turn_frames(Some(21)), Some(10));
         assert_eq!(quick_turn_frames(Some(40)), Some(10));
     }
-
-    #[test]
-    fn update_control_2_encodes_booster_power_down_and_re_enable() {
-        assert_eq!(update_control_2(RefreshMode::PowerDown, true, false), 0x03);
-        assert_eq!(update_control_2(RefreshMode::Full, false, false), 0xF4);
-        assert_eq!(update_control_2(RefreshMode::Full, true, false), 0x34);
-        assert_eq!(update_control_2(RefreshMode::Fast, false, false), 0xFC);
-        assert_eq!(update_control_2(RefreshMode::Fast, true, false), 0x1C);
-        assert_eq!(update_control_2(RefreshMode::FastClean, false, false), 0xD4);
-        assert_eq!(update_control_2(RefreshMode::FastClean, true, false), 0x14);
-    }
 }

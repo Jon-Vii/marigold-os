@@ -176,16 +176,6 @@ pub(crate) async fn prestage_previous(
     .map(|_| ())
 }
 
-/// X3 idle booster power-down is intentionally disabled until verified on
-/// X3 hardware; keep the panel state and refresh paths untouched on X3.
-pub(crate) fn booster_on() -> bool {
-    false
-}
-
-pub(crate) async fn power_down_idle(_epd: &mut Epd) -> Result<(), PanelError> {
-    Ok(())
-}
-
 pub(crate) async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
     let start = Instant::now();
     esp_println::println!(
