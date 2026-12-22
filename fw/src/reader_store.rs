@@ -1218,10 +1218,31 @@ impl ReaderStore {
         self.text_len = self.blocks[first].text_offset as usize;
         self.block_count = first;
         while self.page_count > 0
-            && usize::from(self.pages[self.page_count - 1].first_block) >= first
+            && usize::from(self.pages[self.page_count - 1].first_block)
+                + usize::from(self.pages[self.page_count - 1].block_count)
+                > first
         {
             self.page_count -= 1;
         }
+    }
+
+    /// Conservative upper bound on whether unindexed blocks could push
+    /// `page_count` to `limit`. Every page consumes at least one block, and
+    /// `extend_page_index` revisits at most the last two pages for widow/orphan
+    /// lookahead, so `page_count` cannot reach `limit` while
+    /// `page_count + unindexed_blocks + 2 < limit`.
+    pub(crate) fn pages_could_reach(&self, limit: usize) -> bool {
+        if self.page_count >= limit {
+            return true;
+        }
+        let indexed_blocks = if self.page_count > 0 {
+            let last = self.pages[self.page_count - 1];
+            usize::from(last.first_block) + usize::from(last.block_count)
+        } else {
+            0
+        };
+        let unindexed_blocks = self.block_count.saturating_sub(indexed_blocks);
+        self.page_count + unindexed_blocks + 2 >= limit
     }
 
     pub(crate) fn clear_lines(&mut self) {

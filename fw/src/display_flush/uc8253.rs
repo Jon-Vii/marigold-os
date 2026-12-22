@@ -65,6 +65,11 @@ pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
+/// On X3 (UC8253), keep the full tested init sequence on wake.
+pub(crate) async fn init_panel_wake(epd: &mut Epd) -> Result<(), PanelError> {
+    init_panel(epd).await
+}
+
 pub(crate) async fn flush(
     epd: &mut Epd,
     fb: &Framebuffer,

@@ -16,7 +16,7 @@ use crate::{
     debug, fat,
     filesystem::{
         Attributes, ClusterId, DirEntry, DirectoryInfo, FileInfo, HandleGenerator, LfnBuffer,
-        MAX_FILE_SIZE, Mode, RawDirectory, RawFile, TimeSource, ToShortFileName,
+        MAX_FILE_SIZE, Mode, RawDirectory, RawFile, SeekCheckpoints, TimeSource, ToShortFileName,
     },
     trace,
 };
@@ -557,6 +557,7 @@ where
                     raw_file: file_id,
                     raw_volume: volume_id,
                     current_cluster: (0, entry.cluster),
+                    checkpoints: SeekCheckpoints::new(),
                     current_offset: 0,
                     mode,
                     entry,
@@ -595,6 +596,7 @@ where
                         raw_file,
                         raw_volume: volume_id,
                         current_cluster: (0, dir_entry.cluster),
+                        checkpoints: SeekCheckpoints::new(),
                         current_offset: 0,
                         mode,
                         entry: dir_entry,
@@ -605,6 +607,7 @@ where
                             raw_file,
                             raw_volume: volume_id,
                             current_cluster: (0, dir_entry.cluster),
+                            checkpoints: SeekCheckpoints::new(),
                             current_offset: 0,
                             mode,
                             entry: dir_entry,
@@ -619,6 +622,7 @@ where
                             raw_file,
                             raw_volume: volume_id,
                             current_cluster: (0, dir_entry.cluster),
+                            checkpoints: SeekCheckpoints::new(),
                             current_offset: 0,
                             mode,
                             entry: dir_entry,
@@ -711,6 +715,7 @@ where
             raw_file: file_id,
             raw_volume: volume_id,
             current_cluster: (0, entry.cluster),
+            checkpoints: SeekCheckpoints::new(),
             current_offset: 0,
             mode: Mode::ReadWriteCreate,
             entry,
@@ -866,14 +871,9 @@ where
         let mut space = buffer.len();
         let mut read = 0;
         while space > 0 && !data.open_files[file_idx].eof() {
-            let mut current_cluster = data.open_files[file_idx].current_cluster;
-            let (block_idx, block_offset, block_avail) = data.find_data_on_disk(
-                volume_idx,
-                &mut current_cluster,
-                data.open_files[file_idx].entry.cluster,
-                data.open_files[file_idx].current_offset,
-            )?;
-            data.open_files[file_idx].current_cluster = current_cluster;
+            let current_offset = data.open_files[file_idx].current_offset;
+            let (block_idx, block_offset, block_avail) =
+                data.find_data_on_disk(volume_idx, file_idx, current_offset)?;
             #[cfg(feature = "contiguous-file-read")]
             if block_offset == 0 {
                 // FAT guarantees adjacent sectors only inside the current
@@ -883,7 +883,8 @@ where
                     VolumeType::Fat(fat) => fat.bytes_per_cluster(),
                 };
                 let cluster_remaining = bytes_per_cluster
-                    - (data.open_files[file_idx].current_offset - current_cluster.0);
+                    - (data.open_files[file_idx].current_offset
+                        - data.open_files[file_idx].current_cluster.0);
                 let available = space
                     .min(data.open_files[file_idx].left() as usize)
                     .min(cluster_remaining as usize)
@@ -892,12 +893,12 @@ where
                 if count > 1 {
                     let byte_count = count * Block::LEN;
                     let blocks = Block::from_bytes_mut(&mut buffer[read..read + byte_count]);
-                    // Direct access invalidates the single-sector cache. A
-                    // device error leaves the file offset at this batch's start
-                    // so callers can seek/retry even after a partial transfer.
+                    // Direct access invalidates the data cache slot while
+                    // keeping the FAT slot warm. A device error leaves the
+                    // file offset at this batch's start so callers can
+                    // seek/retry even after a partial transfer.
                     data.block_cache
-                        .block_device()
-                        .read(blocks, block_idx)
+                        .read_direct(blocks, block_idx)
                         .map_err(Error::DeviceError)?;
                     data.open_files[file_idx]
                         .seek_from_current(byte_count as i32)
@@ -957,6 +958,7 @@ where
                         fat.alloc_cluster(&mut data.block_cache, None, false)?
                     }
                 };
+            data.open_files[file_idx].checkpoints.clear();
             debug!(
                 "Alloc first cluster {:?}",
                 data.open_files[file_idx].entry.cluster
@@ -978,55 +980,42 @@ where
         let mut written = 0;
 
         while written < bytes_to_write {
-            let mut current_cluster = data.open_files[file_idx].current_cluster;
             debug!(
                 "Have written bytes {}/{}, finding cluster {:?}",
-                written, bytes_to_write, current_cluster
+                written, bytes_to_write, data.open_files[file_idx].current_cluster
             );
             let current_offset = data.open_files[file_idx].current_offset;
-            let (block_idx, block_offset, block_avail) = match data.find_data_on_disk(
-                volume_idx,
-                &mut current_cluster,
-                data.open_files[file_idx].entry.cluster,
-                current_offset,
-            ) {
-                Ok(vars) => {
-                    debug!(
-                        "Found block_idx={:?}, block_offset={:?}, block_avail={}",
-                        vars.0, vars.1, vars.2
-                    );
-                    vars
-                }
-                Err(Error::EndOfFile) => {
-                    debug!("Extending file");
-                    match data.open_volumes[volume_idx].volume_type {
-                        VolumeType::Fat(ref mut fat) => {
-                            if fat
-                                .alloc_cluster(
-                                    &mut data.block_cache,
-                                    Some(current_cluster.1),
-                                    false,
-                                )
-                                .is_err()
-                            {
-                                return Err(Error::DiskFull);
+            let (block_idx, block_offset, block_avail) =
+                match data.find_data_on_disk(volume_idx, file_idx, current_offset) {
+                    Ok(vars) => {
+                        debug!(
+                            "Found block_idx={:?}, block_offset={:?}, block_avail={}",
+                            vars.0, vars.1, vars.2
+                        );
+                        vars
+                    }
+                    Err(Error::EndOfFile) => {
+                        debug!("Extending file");
+                        let tail_cluster = data.open_files[file_idx].current_cluster.1;
+                        match data.open_volumes[volume_idx].volume_type {
+                            VolumeType::Fat(ref mut fat) => {
+                                if fat
+                                    .alloc_cluster(&mut data.block_cache, Some(tail_cluster), false)
+                                    .is_err()
+                                {
+                                    return Err(Error::DiskFull);
+                                }
+                                debug!("Allocated new FAT cluster, finding offsets...");
+                                let new_offset = data
+                                    .find_data_on_disk(volume_idx, file_idx, current_offset)
+                                    .map_err(|_| Error::AllocationError)?;
+                                debug!("New offset {:?}", new_offset);
+                                new_offset
                             }
-                            debug!("Allocated new FAT cluster, finding offsets...");
-                            let new_offset = data
-                                .find_data_on_disk(
-                                    volume_idx,
-                                    &mut current_cluster,
-                                    data.open_files[file_idx].entry.cluster,
-                                    data.open_files[file_idx].current_offset,
-                                )
-                                .map_err(|_| Error::AllocationError)?;
-                            debug!("New offset {:?}", new_offset);
-                            new_offset
                         }
                     }
-                }
-                Err(e) => return Err(e),
-            };
+                    Err(e) => return Err(e),
+                };
             #[cfg(feature = "contiguous-file-write")]
             if block_offset == 0 {
                 // `current_cluster` now holds the cluster containing
@@ -1037,7 +1026,8 @@ where
                 let bytes_per_cluster = match &data.open_volumes[volume_idx].volume_type {
                     VolumeType::Fat(fat) => fat.bytes_per_cluster(),
                 };
-                let cluster_remaining = bytes_per_cluster - (current_offset - current_cluster.0);
+                let cluster_remaining = bytes_per_cluster
+                    - (current_offset - data.open_files[file_idx].current_cluster.0);
                 let available = (bytes_to_write - written)
                     .min(cluster_remaining as usize)
                     .min(16 * Block::LEN);
@@ -1046,16 +1036,14 @@ where
                     let byte_count = count * Block::LEN;
                     let blocks = Block::from_bytes(&buffer[written..written + byte_count]);
                     trace!("Writing {} blocks from {:?}", count, block_idx);
-                    // Direct access invalidates the single-sector cache, so it
-                    // can never hold a stale copy of a sector written here. A
-                    // device error leaves the file offset and length at this
-                    // batch's start, so callers can seek and retry.
+                    // Direct access invalidates the data cache slot while
+                    // preserving an unrelated FAT slot. A device error leaves
+                    // the file offset and length at this batch's start, so
+                    // callers can seek and retry.
                     data.block_cache
-                        .block_device()
-                        .write(blocks, block_idx)
+                        .write_direct(blocks, block_idx)
                         .map_err(Error::DeviceError)?;
                     written += byte_count;
-                    data.open_files[file_idx].current_cluster = current_cluster;
                     let new_offset = current_offset + byte_count as u32;
                     if new_offset > data.open_files[file_idx].entry.size {
                         data.open_files[file_idx].update_length(new_offset);
@@ -1082,7 +1070,6 @@ where
             debug!("Writing block {:?}", block_idx);
             data.block_cache.write_back()?;
             written += to_copy;
-            data.open_files[file_idx].current_cluster = current_cluster;
 
             let to_copy = to_copy as u32;
             let new_offset = data.open_files[file_idx].current_offset + to_copy;
@@ -1365,8 +1352,7 @@ where
     fn find_data_on_disk(
         &mut self,
         volume_idx: usize,
-        start: &mut (u32, ClusterId),
-        file_start: ClusterId,
+        file_idx: usize,
         desired_offset: u32,
     ) -> Result<(BlockIdx, usize, usize), Error<D::Error>>
     where
@@ -1375,29 +1361,49 @@ where
         let bytes_per_cluster = match &self.open_volumes[volume_idx].volume_type {
             VolumeType::Fat(fat) => fat.bytes_per_cluster(),
         };
-        // do we need to be before our start point?
-        if desired_offset < start.0 {
-            // user wants to go backwards - start from the beginning of the file
-            // because the FAT is only a singly-linked list.
-            start.0 = 0;
-            start.1 = file_start;
+        let file = &mut self.open_files[file_idx];
+        let file_start = file.entry.cluster;
+        let file_size = file.entry.size;
+        // Do we need to be before our current cluster cursor?
+        if desired_offset < file.current_cluster.0 {
+            // Reset to start before checking visited checkpoints below.
+            file.current_cluster = (0, file_start);
+        }
+        // Jump from the nearest visited checkpoint <= desired_offset if it is
+        // closer than our current cursor (accelerates both backward and random
+        // forward seeks).
+        if let Some((cp_offset, cp_cluster)) = file
+            .checkpoints
+            .nearest_before(desired_offset, bytes_per_cluster)
+        {
+            if cp_offset > file.current_cluster.0 {
+                file.current_cluster = (cp_offset, cp_cluster);
+            }
         }
         // How many clusters forward do we need to go?
-        let offset_from_cluster = desired_offset - start.0;
-        // walk through the FAT chain
+        let offset_from_cluster = desired_offset - file.current_cluster.0;
+        // Walk through the FAT chain, recording checkpoints along the way.
         let num_clusters = offset_from_cluster / bytes_per_cluster;
-        for _ in 0..num_clusters {
-            start.1 = match &self.open_volumes[volume_idx].volume_type {
-                VolumeType::Fat(fat) => fat.next_cluster(&mut self.block_cache, start.1)?,
-            };
-            start.0 += bytes_per_cluster;
+        if num_clusters > 0 {
+            file.checkpoints.ensure_stride(file_size, bytes_per_cluster);
+            for _ in 0..num_clusters {
+                let next = match &self.open_volumes[volume_idx].volume_type {
+                    VolumeType::Fat(fat) => {
+                        fat.next_cluster(&mut self.block_cache, file.current_cluster.1)?
+                    }
+                };
+                file.current_cluster.1 = next;
+                file.current_cluster.0 += bytes_per_cluster;
+                file.checkpoints
+                    .record(file.current_cluster.0 / bytes_per_cluster, next);
+            }
         }
         // How many blocks in are we now?
-        let offset_from_cluster = desired_offset - start.0;
+        let offset_from_cluster = desired_offset - file.current_cluster.0;
         assert!(offset_from_cluster < bytes_per_cluster);
         let num_blocks = BlockCount(offset_from_cluster / Block::LEN_U32);
         let block_idx = match &self.open_volumes[volume_idx].volume_type {
-            VolumeType::Fat(fat) => fat.cluster_to_block(start.1),
+            VolumeType::Fat(fat) => fat.cluster_to_block(file.current_cluster.1),
         } + num_blocks;
         let block_offset = (desired_offset % Block::LEN_U32) as usize;
         let available = Block::LEN - block_offset;

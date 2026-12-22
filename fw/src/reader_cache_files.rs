@@ -915,23 +915,19 @@ fn invalid_index(library: &mut ReaderStore) -> BookIndexLoadResult {
 /// Reads the seed run's records, which follow the prefix's, into the
 /// store: contiguous ids from a seed base and pages from
 /// `PROVISIONAL_PAGE_BASE`, spines in order within the run.
-fn read_seed_records<D, T, const ND: usize, const NF: usize, const NV: usize>(
-    file: &File<'_, D, T, ND, NF, NV>,
+fn read_seed_records_with(
+    mut read_exact: impl FnMut(&mut [u8]) -> Result<bool, ()>,
     header: &BookV2Header,
     library: &mut ReaderStore,
-) -> bool
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
+) -> Result<bool, ()> {
     library.seed.clear();
     let Some(first) = header.seed_first_spine else {
-        return true;
+        return Ok(true);
     };
     let seed = &mut library.seed.sections;
     let mut previous_spine = first;
-    let ok = read_records_batched(
-        file,
+    let ok = read_records_batched_with(
+        &mut read_exact,
         BOOK_V2_SECTION_RECORD_BYTES,
         header.seed_section_count as usize,
         |index, bytes| {
@@ -957,10 +953,10 @@ where
             previous_spine = record.spine;
             seed.push(record)
         },
-    );
+    )?;
     if !ok {
         library.seed.clear();
-        return false;
+        return Ok(false);
     }
     library.seed.first_spine = Some(first);
     library.seed.capped = header.seed_capped;
@@ -973,7 +969,223 @@ where
             .last()
             .map_or(first, |section| section.spine.saturating_add(1))
     });
-    true
+    Ok(true)
+}
+
+enum StreamLoadOutcome {
+    /// Checksum verified (or legacy unchecksummed `BOOK.BIN`) and load finished.
+    Verified(BookIndexLoadResult),
+    /// Checksum mismatch on a generation file: caller must try the alternate
+    /// generation.
+    Corrupt,
+}
+
+fn load_v2_book_index_streaming<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    reader: &mut book_generation::HashReader<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    candidate: Option<book_generation::Candidate>,
+    source_identity: (u32, u32),
+    library: &mut ReaderStore,
+) -> Result<StreamLoadOutcome, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let fail_early = |reader: &mut book_generation::HashReader<
+        '_,
+        '_,
+        D,
+        T,
+        MAX_DIRS,
+        MAX_FILES,
+        MAX_VOLUMES,
+    >,
+                      library: &mut ReaderStore|
+     -> Result<StreamLoadOutcome, ()> {
+        library.clear_toc();
+        let _ = invalid_index(library);
+        match candidate {
+            Some(cand) => {
+                // Distinguish a corrupt body (fallback to alternate generation)
+                // from an intact committed generation whose layout/identity
+                // simply differs (stop and rebuild, never resurrect older gen).
+                if reader.finish_and_verify(cand)? {
+                    Ok(StreamLoadOutcome::Verified(BookIndexLoadResult::Invalid))
+                } else {
+                    Ok(StreamLoadOutcome::Corrupt)
+                }
+            }
+            None => Ok(StreamLoadOutcome::Verified(BookIndexLoadResult::Invalid)),
+        }
+    };
+
+    let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
+    if !reader.read_exact(&mut header_bytes)? {
+        return fail_early(reader, library);
+    }
+    let Ok(header) = decode_book_v2_header(&header_bytes) else {
+        return fail_early(reader, library);
+    };
+    let expected_config =
+        reader_layout::reader_layout_config(library.type_settings(), library.portrait());
+    let spacing_changed = header.font_config != expected_config;
+    if header.source_hash != source_identity.0
+        || header.source_size != source_identity.1
+        || header.font_config & !0b11 != expected_config & !0b11
+        || (spacing_changed && header.next_spine.is_some())
+        || header.custom_font_identity != library.custom_font_identity()
+        || header.section_count as usize > MAX_BOOK_SECTIONS
+        || header.toc_count as usize > MAX_SD_TOC_ITEMS
+        || header.toc_text_bytes as usize > MAX_SD_TOC_TEXT_BYTES
+        || header.title_text_bytes as usize > 64
+        || header.author_text_bytes as usize > 64
+        // Pages come from the prefix's sections; a seed run alone may
+        // hold all there is so far.
+        || (header.section_count == 0) != (header.total_pages == 0)
+        || (header.total_pages == 0 && header.seed_section_count == 0)
+        || header.seed_section_count as usize > MAX_SEED_SECTIONS
+        || (header.seed_first_spine.is_none() && header.seed_section_count != 0)
+    {
+        return fail_early(reader, library);
+    }
+    // Straight into the store's table: only a load the caller has just
+    // cleared the store for reaches here, and a failure clears it again.
+    // (A staging copy on the stack would be 12 bytes a section.)
+    let sections = &mut library.book_sections;
+    sections.clear();
+    let mut previous: Option<BookV2SectionRecord> = None;
+    if !read_records_batched_with(
+        |buf| reader.read_exact(buf),
+        BOOK_V2_SECTION_RECORD_BYTES,
+        header.section_count as usize,
+        |index, bytes| {
+            let Ok(record) = decode_book_v2_section(bytes) else {
+                return false;
+            };
+            let expected_start = match previous {
+                None => 0,
+                Some(previous) => {
+                    if record.spine < previous.spine
+                        || usize::from(record.section) / MAX_BOOK_SECTIONS
+                            != usize::from(previous.section) / MAX_BOOK_SECTIONS
+                        || record.section != previous.section + 1
+                    {
+                        return false;
+                    }
+                    previous.start_page + u32::from(previous.page_count)
+                }
+            };
+            if record.page_count == 0
+                || usize::from(record.section) >= 2 * MAX_BOOK_SECTIONS
+                || record.start_page != expected_start
+                || record
+                    .start_page
+                    .checked_add(u32::from(record.page_count))
+                    .is_none_or(|end| end > header.total_pages)
+                || header.next_spine.is_some_and(|next| record.spine >= next)
+                || (index + 1 == usize::from(header.section_count)
+                    && record.start_page + u32::from(record.page_count) != header.total_pages)
+            {
+                return false;
+            }
+            previous = Some(record);
+            sections.push(record)
+        },
+    )? {
+        return fail_early(reader, library);
+    }
+    if !read_seed_records_with(|buf| reader.read_exact(buf), &header, library)? {
+        return fail_early(reader, library);
+    }
+    let mut toc = [EMPTY_TOC_RECORD; MAX_SD_TOC_ITEMS];
+    if !read_records_batched_with(
+        |buf| reader.read_exact(buf),
+        TOC_RECORD_BYTES,
+        header.toc_count as usize,
+        |index, bytes| {
+            let Ok(record) = decode_toc(bytes) else {
+                return false;
+            };
+            if !toc_record_fits_text(record, header.toc_text_bytes) {
+                return false;
+            }
+            toc[index] = record;
+            true
+        },
+    )? {
+        return fail_early(reader, library);
+    }
+    library.clear_toc();
+    if header.toc_text_bytes > 0 {
+        let text_len = header.toc_text_bytes as usize;
+        if !reader.read_exact(&mut library.toc_text[..text_len])? {
+            return fail_early(reader, library);
+        }
+        library.toc_text_len = text_len;
+        library.toc_count = header.toc_count as usize;
+        for (index, record) in toc
+            .iter()
+            .take(header.toc_count as usize)
+            .copied()
+            .enumerate()
+        {
+            library.toc[index] = record;
+            library.toc_page[index] = 0;
+        }
+    }
+    let mut title = [0u8; 64];
+    let mut author = [0u8; 64];
+    let mut title_str = "";
+    let mut author_str = "";
+    if header.title_text_bytes > 0 {
+        let title_len = header.title_text_bytes as usize;
+        if !reader.read_exact(&mut title[..title_len])? {
+            return fail_early(reader, library);
+        }
+        let Ok(parsed_title) = core::str::from_utf8(&title[..title_len]) else {
+            return fail_early(reader, library);
+        };
+        title_str = parsed_title;
+    }
+    if header.author_text_bytes > 0 {
+        let author_len = header.author_text_bytes as usize;
+        if !reader.read_exact(&mut author[..author_len])? {
+            return fail_early(reader, library);
+        }
+        let Ok(parsed_author) = core::str::from_utf8(&author[..author_len]) else {
+            return fail_early(reader, library);
+        };
+        author_str = parsed_author;
+    }
+    // Verify the streamed body checksum before committing labels or index state.
+    if let Some(cand) = candidate {
+        if !reader.finish_and_verify(cand)? {
+            library.clear_toc();
+            let _ = invalid_index(library);
+            return Ok(StreamLoadOutcome::Corrupt);
+        }
+    }
+    if header.title_text_bytes > 0 || header.author_text_bytes > 0 {
+        library.set_book_labels(title_str, author_str);
+    }
+    library.commit_book_index(header.total_pages, header.partial);
+    library.set_book_next_spine(header.next_spine);
+    library.set_book_generated_toc(header.generated_toc);
+    library.set_book_has_images(header.has_images);
+    library.set_text_start_spine(header.text_start_spine);
+    let outcome = if book_v2_predates_images(&header_bytes) {
+        BookIndexLoadResult::BeforeImages { spacing_changed }
+    } else if spacing_changed {
+        BookIndexLoadResult::SpacingMismatch
+    } else {
+        BookIndexLoadResult::Hit
+    };
+    Ok(StreamLoadOutcome::Verified(outcome))
 }
 
 pub(crate) fn load_v2_book_index<
@@ -992,163 +1204,39 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    with_verified_v2_book_file(root, key, |file| {
-        let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
-        if read_exact_file(file, &mut header_bytes).is_err() {
-            return BookIndexLoadResult::Invalid;
-        }
-        let Ok(header) = decode_book_v2_header(&header_bytes) else {
-            return BookIndexLoadResult::Invalid;
+    let Ok(xteink) = root.open_dir(CACHE_ROOT_DIR) else {
+        return BookIndexLoadResult::Miss;
+    };
+    let Ok(cache) = xteink.open_dir(CACHE_V2_DIR) else {
+        return BookIndexLoadResult::Miss;
+    };
+    let Ok(dir) = cache.open_dir(key) else {
+        return BookIndexLoadResult::Miss;
+    };
+    let Ok(ordered) = book_generation::ordered_candidates(&dir) else {
+        return BookIndexLoadResult::Miss;
+    };
+    for (slot, cand) in ordered.into_iter().flatten() {
+        let file = match dir.open_file_in_dir(book_generation::NAMES[slot], Mode::ReadOnly) {
+            Ok(file) => file,
+            Err(embedded_sdmmc::Error::NotFound) => continue,
+            Err(_) => return BookIndexLoadResult::Miss,
         };
-        let expected_config =
-            reader_layout::reader_layout_config(library.type_settings(), library.portrait());
-        let spacing_changed = header.font_config != expected_config;
-        if header.source_hash != source_identity.0
-            || header.source_size != source_identity.1
-            || header.font_config & !0b11 != expected_config & !0b11
-            || (spacing_changed && header.next_spine.is_some())
-            || header.custom_font_identity != library.custom_font_identity()
-            || header.section_count as usize > MAX_BOOK_SECTIONS
-            || header.toc_count as usize > MAX_SD_TOC_ITEMS
-            || header.toc_text_bytes as usize > MAX_SD_TOC_TEXT_BYTES
-            || header.title_text_bytes as usize > 64
-            || header.author_text_bytes as usize > 64
-            // Pages come from the prefix's sections; a seed run alone may
-            // hold all there is so far.
-            || (header.section_count == 0) != (header.total_pages == 0)
-            || (header.total_pages == 0 && header.seed_section_count == 0)
-            || header.seed_section_count as usize > MAX_SEED_SECTIONS
-            || (header.seed_first_spine.is_none() && header.seed_section_count != 0)
-        {
-            return BookIndexLoadResult::Invalid;
+        let mut reader = book_generation::HashReader::new(&file);
+        match load_v2_book_index_streaming(&mut reader, Some(cand), source_identity, library) {
+            Ok(StreamLoadOutcome::Verified(result)) => return result,
+            Ok(StreamLoadOutcome::Corrupt) => continue,
+            Err(()) => return BookIndexLoadResult::Miss,
         }
-        // Straight into the store's table: only a load the caller has just
-        // cleared the store for reaches here, and a failure clears it again.
-        // (A staging copy on the stack would be 12 bytes a section.)
-        let sections = &mut library.book_sections;
-        sections.clear();
-        let mut previous: Option<BookV2SectionRecord> = None;
-        if !read_records_batched(
-            file,
-            BOOK_V2_SECTION_RECORD_BYTES,
-            header.section_count as usize,
-            |index, bytes| {
-                let Ok(record) = decode_book_v2_section(bytes) else {
-                    return false;
-                };
-                let expected_start = match previous {
-                    None => 0,
-                    Some(previous) => {
-                        if record.spine < previous.spine
-                            || usize::from(record.section) / MAX_BOOK_SECTIONS
-                                != usize::from(previous.section) / MAX_BOOK_SECTIONS
-                            || record.section != previous.section + 1
-                        {
-                            return false;
-                        }
-                        previous.start_page + u32::from(previous.page_count)
-                    }
-                };
-                if record.page_count == 0
-                    || usize::from(record.section) >= 2 * MAX_BOOK_SECTIONS
-                    || record.start_page != expected_start
-                    || record
-                        .start_page
-                        .checked_add(u32::from(record.page_count))
-                        .is_none_or(|end| end > header.total_pages)
-                    || header.next_spine.is_some_and(|next| record.spine >= next)
-                    || (index + 1 == usize::from(header.section_count)
-                        && record.start_page + u32::from(record.page_count) != header.total_pages)
-                {
-                    return false;
-                }
-                previous = Some(record);
-                sections.push(record)
-            },
-        ) {
-            library.book_sections.clear();
-            return BookIndexLoadResult::Invalid;
-        }
-        if !read_seed_records(file, &header, library) {
-            return invalid_index(library);
-        }
-        let mut toc = [EMPTY_TOC_RECORD; MAX_SD_TOC_ITEMS];
-        if !read_records_batched(
-            file,
-            TOC_RECORD_BYTES,
-            header.toc_count as usize,
-            |index, bytes| {
-                let Ok(record) = decode_toc(bytes) else {
-                    return false;
-                };
-                if !toc_record_fits_text(record, header.toc_text_bytes) {
-                    return false;
-                }
-                toc[index] = record;
-                true
-            },
-        ) {
-            return invalid_index(library);
-        }
-        library.clear_toc();
-        if header.toc_text_bytes > 0 {
-            let text_len = header.toc_text_bytes as usize;
-            if read_exact_file(file, &mut library.toc_text[..text_len]).is_err() {
-                return invalid_index(library);
-            }
-            library.toc_text_len = text_len;
-            library.toc_count = header.toc_count as usize;
-            for (index, record) in toc
-                .iter()
-                .take(header.toc_count as usize)
-                .copied()
-                .enumerate()
-            {
-                library.toc[index] = record;
-                library.toc_page[index] = 0;
-            }
-        }
-        let mut title = [0u8; 64];
-        let mut author = [0u8; 64];
-        let mut title_str = "";
-        let mut author_str = "";
-        if header.title_text_bytes > 0 {
-            let title_len = header.title_text_bytes as usize;
-            if read_exact_file(file, &mut title[..title_len]).is_err() {
-                return invalid_index(library);
-            }
-            let Ok(parsed_title) = core::str::from_utf8(&title[..title_len]) else {
-                return invalid_index(library);
-            };
-            title_str = parsed_title;
-        }
-        if header.author_text_bytes > 0 {
-            let author_len = header.author_text_bytes as usize;
-            if read_exact_file(file, &mut author[..author_len]).is_err() {
-                return invalid_index(library);
-            }
-            let Ok(parsed_author) = core::str::from_utf8(&author[..author_len]) else {
-                return invalid_index(library);
-            };
-            author_str = parsed_author;
-        }
-        if header.title_text_bytes > 0 || header.author_text_bytes > 0 {
-            library.set_book_labels(title_str, author_str);
-        }
-        library.commit_book_index(header.total_pages, header.partial);
-        library.set_book_next_spine(header.next_spine);
-        library.set_book_generated_toc(header.generated_toc);
-        library.set_book_has_images(header.has_images);
-        library.set_text_start_spine(header.text_start_spine);
-        if book_v2_predates_images(&header_bytes) {
-            BookIndexLoadResult::BeforeImages { spacing_changed }
-        } else if spacing_changed {
-            BookIndexLoadResult::SpacingMismatch
-        } else {
-            BookIndexLoadResult::Hit
-        }
-    })
-    .unwrap_or(BookIndexLoadResult::Miss)
+    }
+    let Ok(file) = dir.open_file_in_dir(CACHE_BOOK_FILE, Mode::ReadOnly) else {
+        return BookIndexLoadResult::Miss;
+    };
+    let mut reader = book_generation::HashReader::new(&file);
+    match load_v2_book_index_streaming(&mut reader, None, source_identity, library) {
+        Ok(StreamLoadOutcome::Verified(result)) => result,
+        Ok(StreamLoadOutcome::Corrupt) | Err(()) => BookIndexLoadResult::Miss,
+    }
 }
 
 /// Settles a book index loaded as `BookIndexLoadResult::BeforeImages`,
@@ -1228,6 +1316,7 @@ where
 /// with the title learned the last time the book was opened. Returns false
 /// (leaving `out` untouched) when there is no cache for the book, the cached
 /// identity doesn't match, or the cache holds no title.
+#[allow(dead_code)]
 pub(crate) fn read_cached_book_title<
     D,
     T,
@@ -1244,32 +1333,56 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    (|| {
-        let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
-        let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
-        let book_dir = cache.open_dir(key).ok()?;
-        // Labels are advisory EPUB metadata, independent of pagination. Most
-        // catalog entries still have a legacy index: avoid probing both absent
-        // generation files for every book at boot. Never use this ordering for
-        // page totals, section loading, or bank retirement.
-        if let Ok(file) = book_dir.open_file_in_dir(CACHE_BOOK_FILE, Mode::ReadOnly) {
+    let Ok(xteink) = root.open_dir(CACHE_ROOT_DIR) else {
+        return false;
+    };
+    let Ok(cache) = xteink.open_dir(CACHE_V2_DIR) else {
+        return false;
+    };
+    read_cached_book_title_in(&cache, key, source_identity, out)
+}
+
+/// Same as [`read_cached_book_title`], given an already-open `XTEINK/CACHE2`
+/// directory so batch scans avoid re-opening `XTEINK` and `CACHE2` per book.
+pub(crate) fn read_cached_book_title_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    cache: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    key: &str,
+    source_identity: (u32, u32),
+    out: &mut String<64>,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Ok(book_dir) = cache.open_dir(key) else {
+        return false;
+    };
+    // Labels are advisory EPUB metadata, independent of pagination. Most
+    // catalog entries still have a legacy index: avoid probing both absent
+    // generation files for every book at boot. Never use this ordering for
+    // page totals, section loading, or bank retirement.
+    if let Ok(file) = book_dir.open_file_in_dir(CACHE_BOOK_FILE, Mode::ReadOnly) {
+        if read_book_title(&file, source_identity, out) {
+            return true;
+        }
+    }
+    // The same source has the same EPUB title regardless of pagination.
+    // Reading a label needs only its matching header and text: selecting a
+    // generation would seek to both footers and walk their FAT chains.
+    for name in book_generation::NAMES {
+        if let Ok(file) = book_dir.open_file_in_dir(name, Mode::ReadOnly) {
             if read_book_title(&file, source_identity, out) {
-                return Some(true);
+                return true;
             }
         }
-        // The same source has the same EPUB title regardless of pagination.
-        // Reading a label needs only its matching header and text: selecting a
-        // generation would seek to both footers and walk their FAT chains.
-        for name in book_generation::NAMES {
-            if let Ok(file) = book_dir.open_file_in_dir(name, Mode::ReadOnly) {
-                if read_book_title(&file, source_identity, out) {
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
-    })()
-    .unwrap_or(false)
+    }
+    false
 }
 
 fn read_book_title<D, T, const ND: usize, const NF: usize, const NV: usize>(
@@ -1327,6 +1440,7 @@ fn label_file_name(open_name: &str, out: &mut String<12>) {
 
 /// Read a legacy uploaded book's stashed label into `out`. Returns false
 /// (leaving `out` untouched) when the book has no sidecar.
+#[allow(dead_code)]
 pub(crate) fn read_upload_label<
     D,
     T,
@@ -1348,6 +1462,26 @@ where
     let Ok(labels) = xteink.open_dir(LABELS_DIR) else {
         return false;
     };
+    read_upload_label_in(&labels, open_name, out)
+}
+
+/// Same as [`read_upload_label`], given an already-open `XTEINK/LABELS`
+/// directory.
+pub(crate) fn read_upload_label_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    labels: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+    out: &mut String<64>,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let mut file_name = String::<12>::new();
     label_file_name(open_name, &mut file_name);
     let Ok(file) = labels.open_file_in_dir(file_name.as_str(), Mode::ReadOnly) else {
@@ -2543,6 +2677,33 @@ where
 /// Read `count` fixed-size records through one staging buffer instead of
 /// one embedded-sdmmc read call per record; the FAT layer pays per-call
 /// overhead, so 4-16 byte reads dominate section and index load time.
+fn read_records_batched_with(
+    mut read_exact: impl FnMut(&mut [u8]) -> Result<bool, ()>,
+    record_len: usize,
+    count: usize,
+    mut apply: impl FnMut(usize, &[u8]) -> bool,
+) -> Result<bool, ()> {
+    if record_len == 0 || record_len > RECORD_STAGE_BYTES {
+        return Ok(false);
+    }
+    let mut stage = [0u8; RECORD_STAGE_BYTES];
+    let per_batch = (RECORD_STAGE_BYTES / record_len) * record_len;
+    let mut index = 0usize;
+    while index < count {
+        let take = ((count - index) * record_len).min(per_batch);
+        if !read_exact(&mut stage[..take])? {
+            return Ok(false);
+        }
+        for chunk in stage[..take].chunks_exact(record_len) {
+            if !apply(index, chunk) {
+                return Ok(false);
+            }
+            index += 1;
+        }
+    }
+    Ok(true)
+}
+
 fn read_records_batched<
     D,
     T,
@@ -2553,31 +2714,19 @@ fn read_records_batched<
     file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     record_len: usize,
     count: usize,
-    mut apply: impl FnMut(usize, &[u8]) -> bool,
+    apply: impl FnMut(usize, &[u8]) -> bool,
 ) -> bool
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    if record_len == 0 || record_len > RECORD_STAGE_BYTES {
-        return false;
-    }
-    let mut stage = [0u8; RECORD_STAGE_BYTES];
-    let per_batch = (RECORD_STAGE_BYTES / record_len) * record_len;
-    let mut index = 0usize;
-    while index < count {
-        let take = ((count - index) * record_len).min(per_batch);
-        if read_exact_file(file, &mut stage[..take]).is_err() {
-            return false;
-        }
-        for chunk in stage[..take].chunks_exact(record_len) {
-            if !apply(index, chunk) {
-                return false;
-            }
-            index += 1;
-        }
-    }
-    true
+    read_records_batched_with(
+        |buf| Ok(read_exact_file(file, buf).is_ok()),
+        record_len,
+        count,
+        apply,
+    )
+    .unwrap_or(false)
 }
 
 /// Fills `out` from the file's current position; anything short of that
@@ -2771,13 +2920,23 @@ where
     let mut count = 0usize;
     let mut pages = 0u32;
     let mut previous_spine = None;
+    let mut pages_dirty = false;
     let ok = with_v2_sections_dir(root, key, |dir| {
         let Some(dir) = dir else {
             return false;
         };
         for section in original_sections.iter() {
             if previous_spine.is_some_and(|spine| spine != section.spine)
-                && !flush_reflow_window(dir, identity, base, library, &mut count, &mut pages, false)
+                && !flush_reflow_window(
+                    dir,
+                    identity,
+                    base,
+                    library,
+                    &mut count,
+                    &mut pages,
+                    &mut pages_dirty,
+                    false,
+                )
             {
                 return false;
             }
@@ -2817,12 +2976,32 @@ where
                 if flags & !0b11 != 0 {
                     return false;
                 }
-                // Leave the same worst-case line headroom as the XHTML sink.
-                if (library.block_count() >= library.block_capacity().saturating_sub(4)
-                    || library.text_capacity_reached()
-                    || library.page_count >= library.page_capacity())
+                // Leave the same worst-case line headroom as the XHTML sink,
+                // deferring `extend_page_index` until pages could actually
+                // reach capacity or a flush is due.
+                let block_or_text_full = library.block_count()
+                    >= library.block_capacity().saturating_sub(4)
+                    || library.text_capacity_reached();
+                let page_full =
+                    if !block_or_text_full && library.pages_could_reach(library.page_capacity()) {
+                        if pages_dirty {
+                            reader_layout::extend_page_index(library);
+                            pages_dirty = false;
+                        }
+                        library.page_count >= library.page_capacity()
+                    } else {
+                        false
+                    };
+                if (block_or_text_full || page_full)
                     && !flush_reflow_window(
-                        dir, identity, base, library, &mut count, &mut pages, true,
+                        dir,
+                        identity,
+                        base,
+                        library,
+                        &mut count,
+                        &mut pages,
+                        &mut pages_dirty,
+                        true,
                     )
                 {
                     return false;
@@ -2843,10 +3022,19 @@ where
                 library.blocks[next].image_height = block.image_height;
                 // The old section may start in the middle of a paragraph.
                 library.block_paragraph_start[next] = flags & 2 != 0;
-                reader_layout::extend_page_index(library);
+                pages_dirty = true;
             }
         }
-        flush_reflow_window(dir, identity, base, library, &mut count, &mut pages, false)
+        flush_reflow_window(
+            dir,
+            identity,
+            base,
+            library,
+            &mut count,
+            &mut pages,
+            &mut pages_dirty,
+            false,
+        )
     });
     if !ok || count == 0 {
         return false;
@@ -2912,6 +3100,7 @@ where
     Some(header)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_reflow_window<D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &Directory<'_, D, T, ND, NF, NV>,
     identity: (u32, u32),
@@ -2919,6 +3108,7 @@ fn flush_reflow_window<D, T, const ND: usize, const NF: usize, const NV: usize>(
     library: &mut ReaderStore,
     count: &mut usize,
     total: &mut u32,
+    pages_dirty: &mut bool,
     carry: bool,
 ) -> bool
 where
@@ -2926,7 +3116,12 @@ where
     T: TimeSource,
 {
     if library.block_count() == 0 {
+        *pages_dirty = false;
         return true;
+    }
+    if *pages_dirty {
+        reader_layout::extend_page_index(library);
+        *pages_dirty = false;
     }
     if *count >= MAX_BOOK_SECTIONS {
         return false;

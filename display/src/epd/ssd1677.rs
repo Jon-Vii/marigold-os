@@ -105,6 +105,60 @@ pub static INIT_SEQUENCE: &[SpiOp] = &[
     },
 ];
 
+/// Faster wake init sequence for deep-sleep and standby wakes where the first
+/// flush immediately overwrites both BW and RED RAM across the full 800x480
+/// panel (`FastClean` or `Full`, or `Fast` with `prev_prestaged == false`).
+/// Omits the two `AUTO_WRITE_*_RAM` full-array fills (~150-250 ms of BUSY wait)
+/// that cold power-on still runs via [`INIT_SEQUENCE`].
+pub static WAKE_INIT_SEQUENCE: &[SpiOp] = &[
+    SpiOp::Reset,
+    SpiOp::Command {
+        cmd: CMD_SW_RESET,
+        data: &[],
+    },
+    SpiOp::WaitBusy,
+    SpiOp::Command {
+        cmd: CMD_TEMP_SENSOR,
+        data: &[0x80],
+    },
+    SpiOp::Command {
+        cmd: CMD_BOOSTER_SOFT_START,
+        data: &[0xAE, 0xC7, 0xC3, 0xC0, 0x40],
+    },
+    SpiOp::Command {
+        cmd: CMD_DRIVER_OUTPUT_CONTROL,
+        data: &[
+            (HEIGHT as u16 - 1) as u8,
+            ((HEIGHT as u16 - 1) >> 8) as u8,
+            0x02,
+        ],
+    },
+    SpiOp::Command {
+        cmd: CMD_BORDER_WAVEFORM,
+        data: &[0x01],
+    },
+    SpiOp::Command {
+        cmd: CMD_DATA_ENTRY_MODE,
+        data: &[DATA_ENTRY_X_INC_Y_DEC],
+    },
+    SpiOp::Command {
+        cmd: CMD_SET_RAM_X_RANGE,
+        data: &ram_x_range(Rect::FULL),
+    },
+    SpiOp::Command {
+        cmd: CMD_SET_RAM_Y_RANGE,
+        data: &ram_y_range(Rect::FULL),
+    },
+    SpiOp::Command {
+        cmd: CMD_DISPLAY_UPDATE_CTRL1,
+        data: &update_control_1(RefreshMode::Full),
+    },
+    SpiOp::Command {
+        cmd: CMD_DISPLAY_UPDATE_CTRL2,
+        data: &[0xF7],
+    },
+];
+
 pub const fn ram_x_range(rect: Rect) -> [u8; 4] {
     let start = rect.x;
     let end = rect.x + rect.w - 1;

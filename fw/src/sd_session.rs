@@ -574,7 +574,10 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
             .spi
             .apply_config(&SpiConfig::default().with_frequency(Rate::from_mhz(SD_DATA_FREQ_MHZ)));
     });
-    let volume_mgr: VolumeManager<_, _, 8, 8, 1> =
+    // `upload_session` is an async fn held inside `display_task`'s static
+    // future, so size its handle tables tightly: peak usage is 4 dirs
+    // (`root`, `BOOKS`, `XTEINK`, `LABELS`) and 1 open file at a time.
+    let volume_mgr: VolumeManager<_, _, 4, 2, 1> =
         VolumeManager::new_with_limits(CountingDevice(card), StaticTime, 5000);
     let Ok(volume) = volume_mgr.open_volume(VolumeIdx(0)) else {
         esp_println::println!("upload: volume open failed");

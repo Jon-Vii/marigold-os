@@ -116,12 +116,16 @@ pub trait BlockDevice {
 
 /// A caching layer for block devices
 ///
-/// Caches a single block.
+/// Caches two blocks: one data/directory slot and one dedicated FAT slot so
+/// FAT table lookups and data reads/writes do not evict each other on every
+/// cluster crossing.
 #[derive(Debug)]
 pub struct BlockCache<D> {
     block_device: D,
     block: [Block; 1],
     block_idx: Option<BlockIdx>,
+    fat_block: [Block; 1],
+    fat_block_idx: Option<BlockIdx>,
 }
 
 impl<D> BlockCache<D>
@@ -134,6 +138,8 @@ where
             block_device,
             block: [Block::new()],
             block_idx: None,
+            fat_block: [Block::new()],
+            fat_block_idx: None,
         }
     }
 
@@ -159,35 +165,120 @@ where
 
     /// Write back a block you read with [`Self::read_mut`] and then modified.
     pub fn write_back(&mut self) -> Result<(), D::Error> {
-        self.block_device.write(
-            &self.block,
-            self.block_idx.expect("write_back with no read"),
-        )
+        let idx = self.block_idx.expect("write_back with no read");
+        self.block_device.write(&self.block, idx)?;
+        if self.fat_block_idx == Some(idx) {
+            self.fat_block_idx = None;
+        }
+        Ok(())
     }
 
     /// Write back a block you read with [`Self::read_mut`] and then modified, but to two locations.
     ///
     /// This is useful for updating two File Allocation Tables.
     pub fn write_back_with_duplicate(&mut self, duplicate: BlockIdx) -> Result<(), D::Error> {
-        self.block_device.write(
-            &self.block,
-            self.block_idx.expect("write_back with no read"),
-        )?;
+        let idx = self.block_idx.expect("write_back with no read");
+        self.block_device.write(&self.block, idx)?;
+        if self.fat_block_idx == Some(idx) {
+            self.fat_block_idx = None;
+        }
         self.block_device.write(&self.block, duplicate)?;
+        if self.fat_block_idx == Some(duplicate) {
+            self.fat_block_idx = None;
+        }
         Ok(())
     }
 
     /// Access a blank sector
     pub fn blank_mut(&mut self, block_idx: BlockIdx) -> &mut Block {
+        if self.fat_block_idx == Some(block_idx) {
+            self.fat_block_idx = None;
+        }
         self.block_idx = Some(block_idx);
         self.block[0].fill(0);
         &mut self.block[0]
     }
 
+    /// Read a FAT sector into the dedicated FAT slot.
+    pub(crate) fn read_fat(&mut self, block_idx: BlockIdx) -> Result<&Block, D::Error> {
+        if self.fat_block_idx != Some(block_idx) {
+            self.fat_block_idx = None;
+            self.block_device.read(&mut self.fat_block, block_idx)?;
+            self.fat_block_idx = Some(block_idx);
+        }
+        Ok(&self.fat_block[0])
+    }
+
+    /// Read a FAT sector mutably into the dedicated FAT slot.
+    pub(crate) fn read_fat_mut(&mut self, block_idx: BlockIdx) -> Result<&mut Block, D::Error> {
+        if self.fat_block_idx != Some(block_idx) {
+            self.fat_block_idx = None;
+            self.block_device.read(&mut self.fat_block, block_idx)?;
+            self.fat_block_idx = Some(block_idx);
+        }
+        Ok(&mut self.fat_block[0])
+    }
+
+    /// Write back the FAT sector modified through [`Self::read_fat_mut`].
+    pub(crate) fn write_back_fat(&mut self) -> Result<(), D::Error> {
+        let idx = self.fat_block_idx.expect("write_back_fat with no read");
+        self.block_device.write(&self.fat_block, idx)?;
+        if self.block_idx == Some(idx) {
+            self.block_idx = None;
+        }
+        Ok(())
+    }
+
+    /// Write back the FAT sector to both FAT copies.
+    pub(crate) fn write_back_fat_with_duplicate(
+        &mut self,
+        duplicate: BlockIdx,
+    ) -> Result<(), D::Error> {
+        let idx = self.fat_block_idx.expect("write_back_fat with no read");
+        self.block_device.write(&self.fat_block, idx)?;
+        if self.block_idx == Some(idx) {
+            self.block_idx = None;
+        }
+        self.block_device.write(&self.fat_block, duplicate)?;
+        if self.block_idx == Some(duplicate) {
+            self.block_idx = None;
+        }
+        Ok(())
+    }
+
+    /// Direct multi-sector read for file data without evicting the FAT slot.
+    #[cfg(feature = "contiguous-file-read")]
+    pub(crate) fn read_direct(
+        &mut self,
+        blocks: &mut [Block],
+        start_block_idx: BlockIdx,
+    ) -> Result<(), D::Error> {
+        self.block_idx = None;
+        self.block_device.read(blocks, start_block_idx)
+    }
+
+    /// Direct multi-sector write for file data without evicting an unrelated FAT slot.
+    #[cfg(feature = "contiguous-file-write")]
+    pub(crate) fn write_direct(
+        &mut self,
+        blocks: &[Block],
+        start_block_idx: BlockIdx,
+    ) -> Result<(), D::Error> {
+        self.block_idx = None;
+        if let Some(fat_idx) = self.fat_block_idx {
+            let end = start_block_idx.0.saturating_add(blocks.len() as u32);
+            if fat_idx.0 >= start_block_idx.0 && fat_idx.0 < end {
+                self.fat_block_idx = None;
+            }
+        }
+        self.block_device.write(blocks, start_block_idx)
+    }
+
     /// Access the block device
     pub fn block_device(&mut self) -> &mut D {
-        // invalidate the cache
+        // invalidate both cache slots
         self.block_idx = None;
+        self.fat_block_idx = None;
         // give them the block device
         &mut self.block_device
     }

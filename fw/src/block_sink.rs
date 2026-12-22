@@ -703,11 +703,17 @@ where
     }
 
     fn flush_if_full(&mut self) {
-        self.rebuild_pages_if_dirty();
-        if self.library.page_count >= self.target_pages
-            || self.library.block_count() >= self.library.block_capacity().saturating_sub(4)
-            || self.library.text_capacity_reached()
+        let block_or_text_full = self.library.block_count()
+            >= self.library.block_capacity().saturating_sub(4)
+            || self.library.text_capacity_reached();
+        let page_full = if !block_or_text_full && self.library.pages_could_reach(self.target_pages)
         {
+            self.rebuild_pages_if_dirty();
+            self.library.page_count >= self.target_pages
+        } else {
+            false
+        };
+        if block_or_text_full || page_full {
             // The line still being filled is not pushed here: the section
             // carries its unfinished last page forward, and the line keeps
             // collecting words until it wraps naturally. Pushing it early

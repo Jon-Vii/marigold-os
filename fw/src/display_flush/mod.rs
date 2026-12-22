@@ -21,11 +21,11 @@ mod uc8253;
 
 #[cfg(not(feature = "device-x3"))]
 pub(crate) use ssd1677::{
-    flush, flush_staged, init_panel, prestage_previous, sleep_panel, stage_frame,
+    flush, flush_staged, init_panel, init_panel_wake, prestage_previous, sleep_panel, stage_frame,
 };
 #[cfg(feature = "device-x3")]
 pub(crate) use uc8253::{
-    flush, flush_staged, init_panel, prestage_previous, sleep_panel, stage_frame,
+    flush, flush_staged, init_panel, init_panel_wake, prestage_previous, sleep_panel, stage_frame,
 };
 
 pub(crate) type Epd = hal_ext::spi_dma::EpdBus<

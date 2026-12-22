@@ -355,6 +355,7 @@ where
         scratch,
         preparation,
     ) {
+        sync_catalog_title_if_needed(root, index, source_identity, library);
         return BookLoadStatus::Ready;
     }
     // Preparation follows. If the type settings or orientation changed since
@@ -453,7 +454,42 @@ where
         set_preview_error(library, "CACHE READ");
         return BookLoadStatus::Error;
     }
-    status_for_load_result(load_result, library)
+    let status = status_for_load_result(load_result, library);
+    if status != BookLoadStatus::Error {
+        sync_catalog_title_if_needed(root, index, source_identity, library);
+    }
+    status
+}
+
+/// Keep `CATALOG.BIN`'s cached display title in sync once a book's real EPUB
+/// title is known. Zero SD I/O when `CATALOG.BIN` already holds that title.
+fn sync_catalog_title_if_needed<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    index: usize,
+    source_identity: (u32, u32),
+    library: &ReaderStore,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if !library.title.is_empty()
+        && library
+            .catalog_entry(index)
+            .is_some_and(|entry| entry.display_label.as_str() != library.title.as_str())
+    {
+        crate::library_sd::update_catalog_title_from_root(
+            root,
+            index,
+            source_identity,
+            library.title.as_str(),
+        );
+    }
 }
 
 #[inline(never)]
@@ -587,14 +623,49 @@ pub(crate) fn load_wifi_credentials(
         .flatten()
 }
 
-/// Kept out of line for the same stack discipline as the store side.
 #[inline(never)]
-pub(crate) fn load_app_state(epd: &mut Epd, sd_cs: &mut Output<'static>) -> Option<AppStateRecord> {
-    // Not point-free: the generic fn item fails the closure's HRTB check.
-    #[allow(clippy::redundant_closure)]
-    sd_session::with_root(epd, sd_cs, |root| reader_cache_files::read_state_file(root))
-        .ok()
-        .flatten()
+pub(crate) fn load_custom_font_manifest_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    library: &mut ReaderStore,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if display::font::builtin_custom_available() {
+        library.set_custom_font(
+            Some(display::font::builtin_custom_name()),
+            display::font::builtin_custom_identity(),
+            &[],
+        );
+        esp_println::println!(
+            "font: builtin custom '{}' identity={:016x}",
+            display::font::builtin_custom_name(),
+            display::font::builtin_custom_identity()
+        );
+        return;
+    }
+    let (entries, count) = reader_cache_files::scan_custom_fonts(root);
+    library.set_custom_fonts(&entries[..count]);
+    if count == 0 {
+        esp_println::println!("font: no custom font pack");
+        return;
+    }
+    for (idx, entry) in entries[..count].iter().enumerate() {
+        esp_println::println!(
+            "font: custom[{}] '{}' file={} identity={:016x}",
+            idx,
+            entry.name.as_str(),
+            entry.open_name.as_str(),
+            entry.identity
+        );
+    }
+    ensure_active_custom_font_faces_from_root(root, library);
 }
 
 #[inline(never)]
@@ -617,22 +688,7 @@ pub(crate) fn load_custom_font_manifest(
         return;
     }
     let _ = sd_session::with_root(epd, sd_cs, |root| {
-        let (entries, count) = reader_cache_files::scan_custom_fonts(root);
-        library.set_custom_fonts(&entries[..count]);
-        if count == 0 {
-            esp_println::println!("font: no custom font pack");
-            return;
-        }
-        for (idx, entry) in entries[..count].iter().enumerate() {
-            esp_println::println!(
-                "font: custom[{}] '{}' file={} identity={:016x}",
-                idx,
-                entry.name.as_str(),
-                entry.open_name.as_str(),
-                entry.identity
-            );
-        }
-        ensure_active_custom_font_faces_from_root(root, library);
+        load_custom_font_manifest_from_root(root, library);
     });
 }
 
@@ -719,13 +775,21 @@ pub(crate) fn track_reading_chapter(
 /// Tags the title with the book's source identity; a colophon shows it only for
 /// that book.
 #[inline(never)]
-pub(crate) fn load_chapter_title(
-    epd: &mut Epd,
-    sd_cs: &mut Output<'static>,
+pub(crate) fn load_chapter_title_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     index: usize,
     chapter: u16,
     library: &mut ReaderStore,
-) {
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let Some(entry) = library.catalog_entry(index) else {
         return;
     };
@@ -733,16 +797,13 @@ pub(crate) fn load_chapter_title(
     let mut display_name = String::<64>::new();
     let _ = display_name.push_str(&entry.display_name);
     let cache_key = proto::cache::cache_key_for(display_name.as_str(), source_identity.1);
-    let found = sd_session::with_root(epd, sd_cs, |root| {
-        reader_cache_files::read_v2_toc_chapter_title(
-            root,
-            cache_key.as_str(),
-            source_identity,
-            chapter,
-            library,
-        )
-    })
-    .unwrap_or(false);
+    let found = reader_cache_files::read_v2_toc_chapter_title(
+        root,
+        cache_key.as_str(),
+        source_identity,
+        chapter,
+        library,
+    );
     if !found {
         // Tag the source even on a miss so a stale title from another book is
         // never shown; the colophon falls back to a numeral for this chapter.
@@ -750,16 +811,38 @@ pub(crate) fn load_chapter_title(
     }
 }
 
-/// Read the book's total page count from its V2 index header at boot restore so
-/// the Home progress bar has a denominator before the book is opened. Returns 0
-/// if unavailable (caller leaves the bar on its fallback).
 #[inline(never)]
-pub(crate) fn restore_book_page_count(
+pub(crate) fn load_chapter_title(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
     index: usize,
+    chapter: u16,
+    library: &mut ReaderStore,
+) {
+    if library.catalog_entry(index).is_none() {
+        return;
+    }
+    let _ = sd_session::with_root(epd, sd_cs, |root| {
+        load_chapter_title_from_root(root, index, chapter, library);
+    });
+}
+
+#[inline(never)]
+pub(crate) fn restore_book_page_count_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    index: usize,
     library: &ReaderStore,
-) -> u32 {
+) -> u32
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let Some(entry) = library.catalog_entry(index) else {
         return 0;
     };
@@ -767,15 +850,90 @@ pub(crate) fn restore_book_page_count(
     let mut display_name = String::<64>::new();
     let _ = display_name.push_str(&entry.display_name);
     let cache_key = proto::cache::cache_key_for(display_name.as_str(), source_identity.1);
-    sd_session::with_root(epd, sd_cs, |root| {
-        reader_cache_files::read_v2_book_total_pages(
+    reader_cache_files::read_v2_book_total_pages(root, cache_key.as_str(), source_identity, library)
+}
+
+/// Fast-path wake preload inside the boot restore SD session: if the book's
+/// verified V2 cache already matches the restored layout and covers `page`,
+/// load its index and section into `library` right away so the subsequent
+/// `OpenBook` resolves as a RAM hit with zero extra SD sessions. On any miss
+/// (missing/stale/reflowable cache), resets the load cleanly so `OpenBook`
+/// handles it through the normal full path.
+#[inline(never)]
+pub(crate) fn try_preload_v2_book_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    library: &mut ReaderStore,
+    index: usize,
+    chapter: u16,
+    page: u32,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Some(entry) = library.catalog_entry(index) else {
+        return false;
+    };
+    let source_identity = (entry.source_hash, entry.byte_size);
+    let mut display_name = String::<64>::new();
+    let _ = display_name.push_str(&entry.display_name);
+    let cache_key = proto::cache::cache_key_for(display_name.as_str(), source_identity.1);
+    library.begin_book_load();
+    library.set_cache_key(cache_key.as_str());
+    let started = Instant::now();
+    if reader_cache_files::load_v2_book_index(root, cache_key.as_str(), source_identity, library)
+        != BookIndexLoadResult::Hit
+    {
+        library.begin_book_load();
+        return false;
+    }
+    let Some(requested_global_page) = library.requested_page(page, None) else {
+        library.begin_book_load();
+        return false;
+    };
+    if library.book_generated_toc()
+        && !generated_toc_is_current(root, cache_key.as_str(), source_identity, library)
+    {
+        library.begin_book_load();
+        return false;
+    }
+    if matches!(
+        reader_cache_files::load_v2_section_by_global_page(
             root,
             cache_key.as_str(),
             source_identity,
+            requested_global_page,
             library,
-        )
-    })
-    .unwrap_or(0)
+        ),
+        CacheLoadResult::Hit { .. }
+    ) {
+        reader_layout::rebuild_toc_page_targets(library);
+        refresh_chapter_tracking(
+            root,
+            cache_key.as_str(),
+            source_identity,
+            requested_global_page,
+            library,
+        );
+        sync_catalog_title_if_needed(root, index, source_identity, library);
+        library.finish_book_load(index, chapter, BookLoadStatus::Ready);
+        library.loaded_index = Some(index);
+        esp_println::println!(
+            "epub: wake preload hit in {} ms (total={} page={})",
+            started.elapsed().as_millis(),
+            library.advertised_page_count(),
+            requested_global_page,
+        );
+        return true;
+    }
+    library.begin_book_load();
+    false
 }
 
 /// Which of an open book's images an idle image pass decodes.

@@ -11,6 +11,13 @@
 //! RTC store registers stay on. STORE0 is the one nobody else claims:
 //! esp-hal, the ROM and the bootloader use STORE1-7 (slow-clock calibration,
 //! boot time, clock frequencies, the wake-stub entry and its CRC).
+//!
+//! We deliberately keep `rtc_fastmem_pd_en = true` rather than retaining the
+//! 8 KB RTC fast memory across deep sleep: keeping RTC fast memory powered
+//! adds microamps of deep-sleep leakage and requires custom sleep-config and
+//! linker retention plumbing, whereas `STORE0` together with single-session
+//! boot restore and deferred drift checks already eliminate the multi-session
+//! wake latency without risking deep-sleep battery draw.
 
 use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::SocResetReason;
