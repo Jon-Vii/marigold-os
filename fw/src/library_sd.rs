@@ -11,7 +11,7 @@ use esp_hal::gpio::Output;
 pub(crate) use catalog_file::{
     catalog_matches_card, load_active_entry_from_root, load_catalog_and_resolve_from_root,
     read_catalog_window_from_root, sweep_orphan_caches, update_catalog_title_from_root,
-    write_catalog_streaming,
+    write_book_list_batch, write_catalog_streaming,
 };
 
 #[inline(never)]
@@ -180,21 +180,4 @@ pub(crate) fn load_active_entry(
         load_active_entry_from_root(root, library, index)
     })
     .unwrap_or(false)
-}
-
-/// Stream the whole catalog into the browser shelf buffer as
-/// `flag|open_name|label` lines (B = /BOOKS, R = card root). Truncates to the
-/// buffer; returns the bytes written.
-#[inline(never)]
-pub(crate) fn write_catalog_listing(
-    epd: &mut Epd,
-    sd_cs: &mut Output<'static>,
-    out: &mut [u8],
-) -> usize {
-    sd_session::with_root(epd, sd_cs, |root| {
-        catalog_file::write_catalog_listing_from_root(root, out)
-    })
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or(0)
 }

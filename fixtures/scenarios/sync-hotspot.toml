@@ -1,0 +1,16 @@
+# AP-Direct transfer mode (travel / no-router hotspot): Previous opens
+# Wireless from Home, Next starts the direct hotspot, and HotspotUp shows
+# the join QR + marigold.local / 192.168.4.1 shelf address.
+
+[[steps]]
+button = "Previous"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+sync = "HotspotUp"
+
+[expect]
+view = "Wireless"
+sync_status = "hotspot-up"

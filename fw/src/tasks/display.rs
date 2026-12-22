@@ -1183,7 +1183,6 @@ fn handle_storage_command(
                     password_len: record.password_len,
                 }
             });
-            loan.catalog_len = crate::library_sd::write_catalog_listing(epd, sd_cs, loan.http_b);
             if crate::SYNC_LOANS.try_send(loan).is_err() {
                 // Unreachable in practice: the wifi task requests exactly
                 // one loan per boot. The memory is gone either way.

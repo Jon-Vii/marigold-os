@@ -8,8 +8,8 @@
 //! only — the device does not tell time.
 
 use crate::{
-    qr_generated, UiFirmwareStatus, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell,
-    UiSyncStatus, UiTocItem, UiView,
+    UiFirmwareStatus, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell, UiSyncStatus,
+    UiTocItem, UiView,
 };
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
@@ -733,7 +733,7 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
         UiSyncStatus::NotConfigured => dash_key(fb, layout, 1, "set up", true),
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 1, "forget", true),
         UiSyncStatus::Error(_) => dash_key(fb, layout, 1, "again", true),
-        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(_) => {
+        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(_) | UiSyncStatus::HotspotUp => {
             dash_key(fb, layout, 1, "done", true)
         }
         _ => dash_unused(fb, layout, 1),
@@ -742,7 +742,12 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
         UiSyncStatus::Idle => dash_key(fb, layout, 2, "forget", false),
         _ => dash_unused(fb, layout, 2),
     }
-    dash_unused(fb, layout, 3);
+    match shell.sync_status {
+        UiSyncStatus::Idle | UiSyncStatus::NotConfigured => {
+            dash_key(fb, layout, 3, "hotspot", false)
+        }
+        _ => dash_unused(fb, layout, 3),
+    }
     heading(fb, layout, "Wireless");
 
     let hint_y = if layout.portrait { 330 } else { 280 };
@@ -752,7 +757,11 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
             draw_text_centered(
                 fb,
                 literata_small(FontStyle::Italic),
-                "set up opens a hotspot your phone can configure",
+                if layout.portrait {
+                    "set up wi-fi \u{00b7} or hotspot to transfer"
+                } else {
+                    "set up opens a hotspot for wi-fi \u{00b7} hotspot transfers directly"
+                },
                 layout.heading_cx,
                 hint_y,
             );
@@ -767,7 +776,11 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
             draw_text_centered(
                 fb,
                 literata_small(FontStyle::Italic),
-                "connect to add and manage books from your browser",
+                if layout.portrait {
+                    "connect on wi-fi \u{00b7} or use direct hotspot"
+                } else {
+                    "connect to manage books \u{00b7} or hotspot for direct transfer"
+                },
                 layout.heading_cx,
                 hint_y,
             );
@@ -790,6 +803,9 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
         UiSyncStatus::Starting | UiSyncStatus::Connecting => {
             centered_note(fb, layout, "joining wi-fi \u{2026}");
         }
+        UiSyncStatus::StartingHotspot => {
+            centered_note(fb, layout, "starting hotspot \u{2026}");
+        }
         UiSyncStatus::Connected(ip) => {
             let mut buf = [0u8; 40];
             let mut cursor = 0;
@@ -798,39 +814,106 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
             centered_note(fb, layout, text_in(&buf, cursor));
         }
         UiSyncStatus::PortalUp => {
-            // The QR joins the open hotspot; the captive DNS then raises
-            // the phone's sign-in sheet with the credential form.
-            draw_qr(
-                fb,
-                &qr_generated::QR_JOIN_BITS,
-                qr_generated::QR_JOIN_SIZE,
-                qr_generated::QR_JOIN_STRIDE,
-                layout.heading_cx,
-                160,
-                5,
-            );
+            // The runtime join QR matches this device's AP SSID (XTEINK-X4 or
+            // XTEINK-X3); the captive DNS then raises the sign-in sheet.
+            draw_ap_join_qr(fb, layout);
+            let mut join_buf = [0u8; 40];
+            let mut cursor = 0;
+            push_str(&mut join_buf, &mut cursor, "scan to join \u{201c}");
+            push_str(&mut join_buf, &mut cursor, display::AP_SSID);
+            push_str(&mut join_buf, &mut cursor, "\u{201d}");
             draw_text_centered(
                 fb,
                 literata_small(FontStyle::Regular),
-                "scan to join \u{201c}XTEINK-X4\u{201d}",
+                text_in(&join_buf, cursor),
                 layout.heading_cx,
-                348,
+                if layout.portrait { 424 } else { 334 },
             );
             draw_text_centered(
                 fb,
                 literata_small(FontStyle::Italic),
-                "then enter your wi-fi in the page that opens \u{00b7} http://192.168.4.1",
+                if layout.portrait {
+                    "then open http://192.168.4.1"
+                } else {
+                    "enter wi-fi or switch to shelf \u{00b7} http://192.168.4.1"
+                },
                 layout.heading_cx,
-                382,
+                if layout.portrait { 462 } else { 368 },
+            );
+        }
+        UiSyncStatus::HotspotUp => {
+            draw_ap_join_qr(fb, layout);
+            let mut join_buf = [0u8; 40];
+            let mut cursor = 0;
+            push_str(&mut join_buf, &mut cursor, "scan to join \u{201c}");
+            push_str(&mut join_buf, &mut cursor, display::AP_SSID);
+            push_str(&mut join_buf, &mut cursor, "\u{201d}");
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Regular),
+                text_in(&join_buf, cursor),
+                layout.heading_cx,
+                if layout.portrait { 424 } else { 330 },
+            );
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Regular),
+                "http://marigold.local \u{00b7} http://192.168.4.1",
+                layout.heading_cx,
+                if layout.portrait { 462 } else { 364 },
+            );
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Italic),
+                "direct hotspot shelf \u{00b7} press done to finish",
+                layout.heading_cx,
+                if layout.portrait { 502 } else { 398 },
             );
         }
         UiSyncStatus::Serving(ip) => {
-            let mut buf = [0u8; 56];
-            let mut cursor = 0;
-            push_str(&mut buf, &mut cursor, "visit ");
-            push_ipv4(&mut buf, &mut cursor, ip);
-            push_str(&mut buf, &mut cursor, " to add and remove books");
-            centered_note(fb, layout, text_in(&buf, cursor));
+            let mut url_buf = [0u8; 32];
+            let mut url_len = 0;
+            push_str(&mut url_buf, &mut url_len, "http://");
+            push_ipv4(&mut url_buf, &mut url_len, ip);
+            push_str(&mut url_buf, &mut url_len, "/");
+            if let Some(qr) = proto::qr::QrCode::encode(&url_buf[..url_len]) {
+                let (qr_top, qr_scale) = if layout.portrait { (196, 7) } else { (134, 6) };
+                draw_qr(
+                    fb,
+                    qr.bits(),
+                    qr.size(),
+                    qr.stride(),
+                    layout.heading_cx,
+                    qr_top,
+                    qr_scale,
+                );
+            }
+            draw_text_centered(
+                fb,
+                literata(FontStyle::Regular),
+                "http://marigold.local",
+                layout.heading_cx,
+                if layout.portrait { 424 } else { 330 },
+            );
+            // Display IP URL without trailing slash for clean readability.
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Regular),
+                text_in(&url_buf, url_len.saturating_sub(1)),
+                layout.heading_cx,
+                if layout.portrait { 464 } else { 366 },
+            );
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Italic),
+                if layout.portrait {
+                    "scan or open to manage shelf"
+                } else {
+                    "scan or open to add books, fonts, or firmware"
+                },
+                layout.heading_cx,
+                if layout.portrait { 504 } else { 400 },
+            );
         }
         UiSyncStatus::CredentialsSaved => {
             centered_note(fb, layout, "wi-fi saved");
@@ -852,6 +935,26 @@ fn render_wireless(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     }
 
     finish_working_screen(fb, shell, layout);
+}
+
+fn draw_ap_join_qr(fb: &mut Framebuffer, layout: ShellLayout) {
+    let mut payload = [0u8; 40];
+    let mut len = 0;
+    push_str(&mut payload, &mut len, "WIFI:T:nopass;S:");
+    push_str(&mut payload, &mut len, display::AP_SSID);
+    push_str(&mut payload, &mut len, ";;");
+    if let Some(qr) = proto::qr::QrCode::encode(&payload[..len]) {
+        let (qr_top, qr_scale) = if layout.portrait { (196, 7) } else { (134, 6) };
+        draw_qr(
+            fb,
+            qr.bits(),
+            qr.size(),
+            qr.stride(),
+            layout.heading_cx,
+            qr_top,
+            qr_scale,
+        );
+    }
 }
 
 /// Blits a packed QR matrix centered on `cx`, `scale` pixels per module,
@@ -1487,6 +1590,85 @@ mod tests {
             );
             assert!(start + landscape_visible <= total);
             assert_eq!(settings_scroll_start(sel, total, true), 0);
+        }
+    }
+
+    #[test]
+    fn wireless_serving_and_hotspot_render_runtime_qr_in_landscape_and_portrait() {
+        use crate::{UiBook, UiFirmwareStatus, UiLibraryStatus};
+        use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins};
+
+        let make_shell = |orientation, sync_status| UiShell {
+            view: UiView::Wireless,
+            orientation,
+            front_pages_left: false,
+            refresh_policy: UiRefreshPolicy::FastOnly,
+            font_size: FontSize::Medium,
+            line_spacing: LineSpacing::Normal,
+            font_weight: FontWeight::Normal,
+            font_family: FontFamily::Literata,
+            alignment: Alignment::Justified,
+            margins: Margins::Narrow,
+            custom_font_name: "",
+            selection: 0,
+            chapter: 0,
+            chapter_title: "",
+            page: 0,
+            page_count: 0,
+            battery_percent: 80,
+            active_book: UiBook {
+                title: "",
+                author: "",
+                progress_permille: 0,
+                cover: None,
+            },
+            library_status: UiLibraryStatus::Empty,
+            library_entries: &[],
+            library_window_start: 0,
+            library_total: 0,
+            firmware_status: UiFirmwareStatus::Empty,
+            firmware_entries: &[],
+            firmware_total: 0,
+            chapters: &[],
+            chapters_window_start: 0,
+            chapters_total: 0,
+            sync_status,
+            wifi_ssid: "HomeNet",
+        };
+
+        for (orientation, frame) in [
+            (UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape),
+            (UiOrientation::PortraitButtonsLeft, FbFrame::Portrait),
+        ] {
+            for status in [
+                UiSyncStatus::Serving([192, 168, 1, 23]),
+                UiSyncStatus::HotspotUp,
+                UiSyncStatus::PortalUp,
+            ] {
+                let mut fb = Framebuffer::new();
+                fb.set_frame(frame);
+                let shell = make_shell(orientation, status);
+                render_shell(&mut fb, &shell);
+
+                // Verify the QR region contains substantial dark ink (finder patterns + modules).
+                let layout = shell_layout(&shell);
+                let (qr_top, qr_scale) = if layout.portrait { (196, 7) } else { (134, 6) };
+                let edge = 25 * qr_scale;
+                let left = (layout.heading_cx - edge / 2) as usize;
+                let top = qr_top as usize;
+                let mut dark_pixels = 0usize;
+                for y in top..top + edge as usize {
+                    for x in left..left + edge as usize {
+                        if !fb.pixel(x, y) {
+                            dark_pixels += 1;
+                        }
+                    }
+                }
+                assert!(
+                    dark_pixels > (edge as usize * edge as usize) / 4,
+                    "QR region had too few dark pixels ({dark_pixels}) for {status:?} in {orientation:?}"
+                );
+            }
         }
     }
 }

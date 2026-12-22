@@ -1,8 +1,11 @@
 use crate::display_flush::Epd;
-use crate::upload::{upload_short_alias, UploadBegin, UploadChunk, UploadName};
+use crate::upload::{
+    upload_firmware_short_alias, upload_font_short_alias, upload_short_alias, ListChunk,
+    UploadBegin, UploadChunk, UploadName, UploadStatus,
+};
 use crate::{
-    DISPLAY_COMMANDS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS, UPLOAD_RETURNS, UPLOAD_STOPPED,
-    UPLOAD_STOP_REQUESTS,
+    DISPLAY_COMMANDS, LIST_CHUNKS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS, UPLOAD_RETURNS,
+    UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
 };
 use app_core::DisplayCommand;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -596,28 +599,14 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         return;
     };
     let root = Directory::new(raw_root, &volume_mgr);
-    // New books invalidate the catalog snapshot: the next boot's cache
-    // load misses and runs a full scan, which is how uploads surface.
-    if let Ok(xteink) = root.open_dir("XTEINK") {
-        let _ = remove_file_reclaiming_clusters(&xteink, "CATALOG.BIN");
-        esp_println::println!("upload: catalog snapshot invalidated");
-    }
-    let exit = match open_books_dir(&root) {
-        Some(books) => serve_uploads(&root, &books).await,
-        None => {
-            // No /BOOKS and none can be made: nothing on the card to
-            // protect. Refuse uploads but still honour Exit and Sleep.
-            esp_println::println!("upload: BOOKS directory unavailable");
-            refuse_uploads_until_exit().await
-        }
-    };
+    let exit = serve_uploads(&root).await;
     drop(root);
     let _ = volume_mgr.close_volume(raw_volume);
     drop(volume_mgr);
     finish_upload_session(epd, sd_cs, exit).await;
 }
 
-fn open_books_dir<
+fn open_or_make_dir<
     'a,
     D,
     T,
@@ -625,22 +614,47 @@ fn open_books_dir<
     const MAX_FILES: usize,
     const MAX_VOLUMES: usize,
 >(
-    root: &'a Directory<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    parent: &'a Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    name: &str,
 ) -> Option<Directory<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    match root.open_dir("BOOKS") {
-        Ok(books) => Some(books),
-        Err(_) => match root.make_dir_in_dir("BOOKS") {
-            Ok(()) => root.open_dir("BOOKS").ok(),
+    match parent.open_dir(name) {
+        Ok(dir) => Some(dir),
+        Err(_) => match parent.make_dir_in_dir(name) {
+            Ok(()) => parent.open_dir(name).ok(),
             Err(_) => None,
         },
     }
 }
 
-/// Serve upload and removal requests until the session's Exit or a Sleep.
+fn invalidate_catalog_snapshot<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    catalog_dirty: &mut bool,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if *catalog_dirty {
+        return;
+    }
+    if let Ok(xteink) = root.open_dir(proto::cache::CACHE_ROOT_DIR) {
+        let _ = remove_file_reclaiming_clusters(&xteink, "CATALOG.BIN");
+        esp_println::println!("upload: catalog snapshot invalidated");
+    }
+    *catalog_dirty = true;
+}
+
+/// Serve wireless shelf listings, uploads, deletions, and credential saves
+/// until the session's Exit or a Sleep.
 async fn serve_uploads<
     D,
     T,
@@ -649,12 +663,12 @@ async fn serve_uploads<
     const MAX_VOLUMES: usize,
 >(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    books: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
 ) -> UploadSessionExit
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    let mut catalog_dirty = false;
     loop {
         let begin = match select(
             UPLOAD_BEGINS.receive(),
@@ -671,36 +685,563 @@ where
                 DisplayCommand::Render(_) | DisplayCommand::StageNext { .. },
             )) => continue,
         };
-        let ok = if begin.delete {
-            let removed = if begin.in_books {
-                remove_file_reclaiming_clusters(books, begin.name.as_str())
-            } else {
-                remove_file_reclaiming_clusters(root, begin.name.as_str())
-            };
-            if removed {
-                crate::reader_cache_files::delete_upload_label(root, begin.name.as_str());
-            }
-            removed
-        } else {
-            match write_one_book(books, &begin).await {
-                UploadWrite::Finished(Some(written_name)) => {
-                    // New uploads carry their display name in VFAT itself.
-                    // Remove a stale sidecar sharing the chosen alias.
-                    crate::reader_cache_files::delete_upload_label(root, written_name.as_str());
-                    true
+
+        let status = match begin {
+            UploadBegin::ListBooks => match stream_list(root, ListKind::Books).await {
+                Ok(()) => continue,
+                Err(exit) => return exit,
+            },
+            UploadBegin::ListFonts => match stream_list(root, ListKind::Fonts).await {
+                Ok(()) => continue,
+                Err(exit) => return exit,
+            },
+            UploadBegin::ListFirmware => match stream_list(root, ListKind::Firmware).await {
+                Ok(()) => continue,
+                Err(exit) => return exit,
+            },
+            UploadBegin::DeleteBook { name, in_books } => {
+                let removed = if in_books {
+                    root.open_dir("BOOKS")
+                        .ok()
+                        .is_some_and(|books| remove_file_reclaiming_clusters(&books, name.as_str()))
+                } else {
+                    remove_file_reclaiming_clusters(root, name.as_str())
+                };
+                if removed {
+                    crate::reader_cache_files::delete_upload_label(root, name.as_str());
+                    invalidate_catalog_snapshot(root, &mut catalog_dirty);
+                    UploadStatus::Ok
+                } else {
+                    UploadStatus::NotFound
                 }
-                UploadWrite::Finished(None) => false,
-                UploadWrite::Interrupted(exit) => return exit,
+            }
+            UploadBegin::WriteBook { name, long_name } => {
+                let result = if let Some(books) = open_or_make_dir(root, "BOOKS") {
+                    write_validated_file(
+                        &books,
+                        name.as_str(),
+                        long_name.as_str(),
+                        upload_short_alias,
+                        FileValidator::Book,
+                    )
+                    .await
+                } else {
+                    match drain_until_end().await {
+                        Ok(()) => UploadWrite::Finished(Err(UploadStatus::StorageError)),
+                        Err(exit) => UploadWrite::Interrupted(exit),
+                    }
+                };
+                match result {
+                    UploadWrite::Finished(Ok(written_name)) => {
+                        crate::reader_cache_files::delete_upload_label(root, written_name.as_str());
+                        invalidate_catalog_snapshot(root, &mut catalog_dirty);
+                        UploadStatus::Ok
+                    }
+                    UploadWrite::Finished(Err(err)) => err,
+                    UploadWrite::Interrupted(exit) => return exit,
+                }
+            }
+            UploadBegin::WriteFont {
+                name,
+                long_name,
+                expected_len,
+            } => {
+                let result = if let Some(xteink) =
+                    open_or_make_dir(root, proto::cache::CACHE_ROOT_DIR)
+                {
+                    if let Some(fonts) = open_or_make_dir(&xteink, proto::font_pack::FONT_PACK_DIR)
+                    {
+                        write_validated_file(
+                            &fonts,
+                            name.as_str(),
+                            long_name.as_str(),
+                            upload_font_short_alias,
+                            FileValidator::Font { expected_len },
+                        )
+                        .await
+                    } else {
+                        match drain_until_end().await {
+                            Ok(()) => UploadWrite::Finished(Err(UploadStatus::StorageError)),
+                            Err(exit) => UploadWrite::Interrupted(exit),
+                        }
+                    }
+                } else {
+                    match drain_until_end().await {
+                        Ok(()) => UploadWrite::Finished(Err(UploadStatus::StorageError)),
+                        Err(exit) => UploadWrite::Interrupted(exit),
+                    }
+                };
+                match result {
+                    UploadWrite::Finished(Ok(_)) => UploadStatus::Ok,
+                    UploadWrite::Finished(Err(err)) => err,
+                    UploadWrite::Interrupted(exit) => return exit,
+                }
+            }
+            UploadBegin::DeleteFont { name } => {
+                let removed = root
+                    .open_dir(proto::cache::CACHE_ROOT_DIR)
+                    .ok()
+                    .and_then(|xteink| {
+                        xteink
+                            .open_dir(proto::font_pack::FONT_PACK_DIR)
+                            .ok()
+                            .map(|fonts| remove_file_reclaiming_clusters(&fonts, name.as_str()))
+                    })
+                    .unwrap_or(false);
+                if removed {
+                    UploadStatus::Ok
+                } else {
+                    UploadStatus::NotFound
+                }
+            }
+            UploadBegin::WriteFirmware {
+                name,
+                long_name,
+                expected_len,
+            } => {
+                match write_validated_file(
+                    root,
+                    name.as_str(),
+                    long_name.as_str(),
+                    upload_firmware_short_alias,
+                    FileValidator::Firmware { expected_len },
+                )
+                .await
+                {
+                    UploadWrite::Finished(Ok(_)) => UploadStatus::Ok,
+                    UploadWrite::Finished(Err(err)) => err,
+                    UploadWrite::Interrupted(exit) => return exit,
+                }
+            }
+            UploadBegin::DeleteFirmware { name } => {
+                let removed = !proto::ota::is_legacy_trigger_alias(name.as_str())
+                    && remove_file_reclaiming_clusters(root, name.as_str());
+                if removed {
+                    UploadStatus::Ok
+                } else {
+                    UploadStatus::NotFound
+                }
+            }
+            UploadBegin::SaveWifi(credentials) => {
+                let record = hal_ext::nvm::WifiCredentialsRecord {
+                    ssid: credentials.ssid,
+                    ssid_len: credentials.ssid_len,
+                    password: credentials.password,
+                    password_len: credentials.password_len,
+                };
+                if crate::reader_cache_files::write_wifi_file(root, record).is_ok() {
+                    UploadStatus::Ok
+                } else {
+                    UploadStatus::StorageError
+                }
             }
         };
-        esp_println::println!(
-            "upload: '{}' {} ok={}",
-            begin.name,
-            if begin.delete { "delete" } else { "write" },
-            ok
-        );
-        UPLOAD_RESULTS.send(ok).await;
+        esp_println::println!("upload: op status={:?}", status);
+        UPLOAD_RESULTS.send(status).await;
     }
+}
+
+#[derive(Clone, Copy)]
+enum ListKind {
+    Books,
+    Fonts,
+    Firmware,
+}
+
+async fn stream_list<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    kind: ListKind,
+) -> Result<(), UploadSessionExit>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut skip = 0usize;
+    loop {
+        let chunk = next_upload_chunk().await?;
+        let Some(buffer) = chunk.buffer else {
+            return Ok(());
+        };
+        if chunk.abort {
+            UPLOAD_RETURNS.send(buffer).await;
+            return Ok(());
+        }
+        let batch = match kind {
+            ListKind::Books => crate::library_sd::write_book_list_batch(root, skip, buffer),
+            ListKind::Fonts => write_font_list_batch(root, skip, buffer),
+            ListKind::Firmware => write_firmware_list_batch(root, skip, buffer),
+        };
+        match batch {
+            Ok((written, emitted, has_more)) => {
+                skip += emitted;
+                let last = !has_more || emitted == 0;
+                LIST_CHUNKS
+                    .send(ListChunk {
+                        buffer,
+                        len: written,
+                        last,
+                        ok: true,
+                    })
+                    .await;
+                if last {
+                    return Ok(());
+                }
+            }
+            Err(()) => {
+                LIST_CHUNKS
+                    .send(ListChunk {
+                        buffer,
+                        len: 0,
+                        last: true,
+                        ok: false,
+                    })
+                    .await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn write_font_list_batch<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    mut skip: usize,
+    out: &mut [u8],
+) -> Result<(usize, usize, bool), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use core::fmt::Write;
+    use heapless::String;
+
+    const FONT_SCAN_BATCH: usize = 8;
+    let Ok(xteink) = root.open_dir(proto::cache::CACHE_ROOT_DIR) else {
+        return Ok((0, 0, false));
+    };
+    let Ok(fonts) = xteink.open_dir(proto::font_pack::FONT_PACK_DIR) else {
+        return Ok((0, 0, false));
+    };
+
+    let mut at = 0usize;
+    let mut emitted = 0usize;
+    loop {
+        let mut names = [const { String::<16>::new() }; FONT_SCAN_BATCH];
+        let mut fallbacks = [const { String::<64>::new() }; FONT_SCAN_BATCH];
+        let mut sizes = [0u32; FONT_SCAN_BATCH];
+        let mut batch_len = 0usize;
+        let mut seen = 0usize;
+        let mut dir_has_more = false;
+        let mut lfn_storage = [0u8; 192];
+        let mut lfn_buffer = embedded_sdmmc::LfnBuffer::new(&mut lfn_storage);
+        fonts
+            .iterate_dir_lfn(&mut lfn_buffer, |entry, long_name| {
+                if entry.attributes.is_directory()
+                    || entry.attributes.is_volume()
+                    || entry.size == 0
+                {
+                    return;
+                }
+                let mut open_name = String::<16>::new();
+                if write!(open_name, "{}", entry.name).is_err() || open_name.is_empty() {
+                    return;
+                }
+                let shown = long_name.unwrap_or(open_name.as_str());
+                if shown.starts_with('.') || !has_ascii_ext(shown, "fnt") {
+                    return;
+                }
+                let idx = seen;
+                seen += 1;
+                if idx < skip {
+                    return;
+                }
+                if batch_len < FONT_SCAN_BATCH {
+                    let _ = fallbacks[batch_len].push_str(
+                        shown
+                            .get(..shown.floor_char_boundary(64.min(shown.len())))
+                            .unwrap_or(""),
+                    );
+                    names[batch_len] = open_name;
+                    sizes[batch_len] = entry.size;
+                    batch_len += 1;
+                } else {
+                    dir_has_more = true;
+                }
+            })
+            .map_err(|_| ())?;
+
+        if batch_len == 0 {
+            return Ok((at, emitted, false));
+        }
+
+        for i in 0..batch_len {
+            let mut label = String::<64>::new();
+            if !read_font_pack_display_name(&fonts, names[i].as_str(), &mut label) {
+                label = fallbacks[i].clone();
+            }
+            match proto::upload::format_asset_list_line(
+                names[i].as_str(),
+                label.as_str(),
+                sizes[i],
+                &mut out[at..],
+            ) {
+                Some(written) => {
+                    at += written;
+                    emitted += 1;
+                    skip += 1;
+                }
+                None => return Ok((at, emitted, true)),
+            }
+        }
+        if !dir_has_more {
+            return Ok((at, emitted, false));
+        }
+    }
+}
+
+#[inline(never)]
+fn read_font_pack_display_name<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    fonts: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+    out: &mut heapless::String<64>,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Ok(file) = fonts.open_file_in_dir(open_name, Mode::ReadOnly) else {
+        return false;
+    };
+    let mut hdr_bytes = [0u8; proto::font_pack::FONT_PACK_HEADER_BYTES];
+    if read_file_exact(&file, &mut hdr_bytes).is_err() {
+        return false;
+    }
+    let Ok(hdr) = proto::font_pack::FontPackHeader::decode(&hdr_bytes) else {
+        return false;
+    };
+    if file.length() != hdr.total_len || hdr.name_len == 0 {
+        return false;
+    }
+    if file.seek_from_start(hdr.name_offset).is_err() {
+        return false;
+    }
+    let mut name_buf = [0u8; proto::font_pack::FONT_PACK_MAX_NAME_BYTES];
+    let n = hdr.name_len as usize;
+    if read_file_exact(&file, &mut name_buf[..n]).is_err() {
+        return false;
+    }
+    let Ok(decoded) = proto::font_pack::decode_font_pack_name::<64>(hdr, &name_buf[..n]) else {
+        return false;
+    };
+    if decoded.trim().is_empty() {
+        return false;
+    }
+    out.clear();
+    let _ = out.push_str(decoded.as_str());
+    true
+}
+
+#[inline(never)]
+fn write_firmware_list_batch<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    skip: usize,
+    out: &mut [u8],
+) -> Result<(usize, usize, bool), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use core::fmt::Write;
+    use heapless::String;
+
+    let mut at = 0usize;
+    let mut seen = 0usize;
+    let mut emitted = 0usize;
+    let mut has_more = false;
+    let mut lfn_storage = [0u8; 192];
+    let mut lfn_buffer = embedded_sdmmc::LfnBuffer::new(&mut lfn_storage);
+    root.iterate_dir_lfn(&mut lfn_buffer, |entry, long_name| {
+        if entry.attributes.is_directory() || entry.attributes.is_volume() || entry.size == 0 {
+            return;
+        }
+        let mut open_name = String::<16>::new();
+        if write!(open_name, "{}", entry.name).is_err() || open_name.is_empty() {
+            return;
+        }
+        let display_name = long_name.unwrap_or(open_name.as_str());
+        if !has_ascii_ext(display_name, "bin")
+            || proto::ota::is_legacy_trigger_alias(display_name)
+            || proto::ota::is_legacy_trigger_alias(open_name.as_str())
+        {
+            return;
+        }
+        let idx = seen;
+        seen += 1;
+        if idx < skip || has_more {
+            return;
+        }
+        match proto::upload::format_asset_list_line(
+            open_name.as_str(),
+            display_name,
+            entry.size,
+            &mut out[at..],
+        ) {
+            Some(written) => {
+                at += written;
+                emitted += 1;
+            }
+            None => has_more = true,
+        }
+    })
+    .map_err(|_| ())?;
+    Ok((at, emitted, has_more))
+}
+
+fn has_ascii_ext(name: &str, ext: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, found)| found.eq_ignore_ascii_case(ext))
+}
+
+fn read_file_exact<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    file: &embedded_sdmmc::File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    mut out: &mut [u8],
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    while !out.is_empty() {
+        let read = file.read(out).map_err(|_| ())?;
+        if read == 0 {
+            return Err(());
+        }
+        let tmp = out;
+        out = &mut tmp[read..];
+    }
+    Ok(())
+}
+
+struct SdImageSource<
+    'f,
+    D: BlockDevice,
+    T: TimeSource,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(&'f embedded_sdmmc::File<'f, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>);
+
+impl<
+        D: BlockDevice,
+        T: TimeSource,
+        const MAX_DIRS: usize,
+        const MAX_FILES: usize,
+        const MAX_VOLUMES: usize,
+    > proto::ota::ImageSource for SdImageSource<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
+{
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        read_file_exact(self.0, buf)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileValidator {
+    Book,
+    Font { expected_len: usize },
+    Firmware { expected_len: usize },
+}
+
+#[inline(never)]
+fn validate_written_font<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    dir: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+    expected_len: usize,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Ok(file) = dir.open_file_in_dir(open_name, Mode::ReadOnly) else {
+        return false;
+    };
+    if file.length() as usize != expected_len {
+        return false;
+    }
+    let mut hdr_bytes = [0u8; proto::font_pack::FONT_PACK_HEADER_BYTES];
+    if read_file_exact(&file, &mut hdr_bytes).is_err() {
+        return false;
+    }
+    let Ok(hdr) = proto::font_pack::FontPackHeader::decode(&hdr_bytes) else {
+        return false;
+    };
+    if hdr.total_len as usize != expected_len || hdr.face_count == 0 || hdr.name_len == 0 {
+        return false;
+    }
+    if file.seek_from_start(hdr.name_offset).is_err() {
+        return false;
+    }
+    let mut name_buf = [0u8; proto::font_pack::FONT_PACK_MAX_NAME_BYTES];
+    let n = hdr.name_len as usize;
+    if read_file_exact(&file, &mut name_buf[..n]).is_err() {
+        return false;
+    }
+    proto::font_pack::decode_font_pack_name::<64>(hdr, &name_buf[..n])
+        .is_ok_and(|name| !name.trim().is_empty())
+}
+
+#[inline(never)]
+fn validate_written_firmware<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    open_name: &str,
+    expected_len: usize,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Ok(file) = root.open_file_in_dir(open_name, Mode::ReadOnly) else {
+        return false;
+    };
+    let len = file.length() as usize;
+    if len != expected_len {
+        return false;
+    }
+    proto::ota::validate_image(&mut SdImageSource(&file), len, None).is_ok()
 }
 
 async fn finish_upload_session(
@@ -727,7 +1268,7 @@ enum UploadSessionExit {
 }
 
 enum UploadWrite {
-    Finished(Option<UploadName>),
+    Finished(Result<UploadName, UploadStatus>),
     Interrupted(UploadSessionExit),
 }
 
@@ -761,48 +1302,117 @@ where
     directory.delete_file_in_dir(name).is_ok()
 }
 
-async fn write_one_book<
+async fn write_validated_file<
     D,
     T,
     const MAX_DIRS: usize,
     const MAX_FILES: usize,
     const MAX_VOLUMES: usize,
 >(
-    books: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    begin: &UploadBegin,
+    dir: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    initial_name: &str,
+    long_name: &str,
+    alias_fn: fn(&str, u16) -> UploadName,
+    validator: FileValidator,
 ) -> UploadWrite
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let Some(target) = resolve_upload_target(books, begin) else {
+    // Pre-check minimum declared lengths before touching the FAT directory.
+    let precheck_ok = match validator {
+        FileValidator::Book => true,
+        FileValidator::Font { expected_len } => {
+            expected_len >= proto::font_pack::FONT_PACK_HEADER_BYTES
+        }
+        FileValidator::Firmware { expected_len } => expected_len >= proto::ota::MIN_IMAGE_LEN,
+    };
+    if !precheck_ok {
         return match drain_until_end().await {
-            Ok(()) => UploadWrite::Finished(None),
+            Ok(()) => UploadWrite::Finished(Err(UploadStatus::InvalidFormat)),
+            Err(exit) => UploadWrite::Interrupted(exit),
+        };
+    }
+
+    let target = match resolve_upload_target(dir, initial_name, long_name, alias_fn) {
+        Ok(target) => target,
+        Err(status) => {
+            return match drain_until_end().await {
+                Ok(()) => UploadWrite::Finished(Err(status)),
+                Err(exit) => UploadWrite::Interrupted(exit),
+            };
+        }
+    };
+    let Ok(file) = dir.create_file_in_dir_lfn(long_name, target.as_str()) else {
+        return match drain_until_end().await {
+            Ok(()) => UploadWrite::Finished(Err(UploadStatus::StorageError)),
             Err(exit) => UploadWrite::Interrupted(exit),
         };
     };
-    let file = books.create_file_in_dir_lfn(begin.long_name.as_str(), target.name.as_str());
-    let Ok(file) = file else {
-        return match drain_until_end().await {
-            Ok(()) => UploadWrite::Finished(None),
-            Err(exit) => UploadWrite::Interrupted(exit),
-        };
-    };
-    let mut failed = false;
+
+    let mut header_buf = [0u8; proto::font_pack::FONT_PACK_HEADER_BYTES];
+    let mut header_filled = 0usize;
+    let mut header_checked = false;
+    let mut total_written = 0usize;
+    let mut fail_status: Option<UploadStatus> = None;
     let mut aborted = false;
+
     loop {
         let chunk = match next_upload_chunk().await {
             Ok(chunk) => chunk,
             Err(exit) => {
                 drop(file);
-                let _ = remove_file_reclaiming_clusters(books, target.name.as_str());
+                let _ = remove_file_reclaiming_clusters(dir, target.as_str());
                 return UploadWrite::Interrupted(exit);
             }
         };
-        if !failed && !chunk.abort {
+        if fail_status.is_none() && !chunk.abort {
             if let Some(buffer) = &chunk.buffer {
-                if file.write(&buffer[..chunk.len.min(buffer.len())]).is_err() {
-                    failed = true;
+                let data = &buffer[..chunk.len.min(buffer.len())];
+                if header_filled < header_buf.len() {
+                    let take = (header_buf.len() - header_filled).min(data.len());
+                    header_buf[header_filled..header_filled + take].copy_from_slice(&data[..take]);
+                    header_filled += take;
+                }
+                if !header_checked {
+                    match validator {
+                        FileValidator::Book => header_checked = true,
+                        FileValidator::Font { expected_len }
+                            if header_filled >= proto::font_pack::FONT_PACK_HEADER_BYTES =>
+                        {
+                            header_checked = true;
+                            let valid = proto::font_pack::FontPackHeader::decode(&header_buf)
+                                .is_ok_and(|hdr| {
+                                    hdr.total_len as usize == expected_len
+                                        && hdr.face_count > 0
+                                        && hdr.name_len > 0
+                                });
+                            if !valid {
+                                fail_status = Some(UploadStatus::InvalidFormat);
+                            }
+                        }
+                        FileValidator::Firmware { expected_len }
+                            if header_filled >= proto::ota::HEADER_LEN =>
+                        {
+                            header_checked = true;
+                            if proto::ota::validate_image_header(
+                                &header_buf[..proto::ota::HEADER_LEN],
+                                expected_len,
+                            )
+                            .is_err()
+                            {
+                                fail_status = Some(UploadStatus::InvalidFormat);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if fail_status.is_none() && !data.is_empty() {
+                    if file.write(data).is_err() {
+                        fail_status = Some(UploadStatus::StorageError);
+                    } else {
+                        total_written += data.len();
+                    }
                 }
             }
         }
@@ -814,15 +1424,34 @@ where
         }
     }
     drop(file);
-    if failed || aborted {
-        let _ = remove_file_reclaiming_clusters(books, target.name.as_str());
-        return UploadWrite::Finished(None);
-    }
-    UploadWrite::Finished(Some(target.name))
-}
 
-struct UploadTarget {
-    name: UploadName,
+    if let Some(err) = fail_status {
+        let _ = remove_file_reclaiming_clusters(dir, target.as_str());
+        return UploadWrite::Finished(Err(err));
+    }
+    if aborted || total_written == 0 {
+        let _ = remove_file_reclaiming_clusters(dir, target.as_str());
+        return UploadWrite::Finished(Err(UploadStatus::StorageError));
+    }
+
+    let post_valid = match validator {
+        FileValidator::Book => true,
+        FileValidator::Font { expected_len } => {
+            total_written == expected_len
+                && header_checked
+                && validate_written_font(dir, target.as_str(), expected_len)
+        }
+        FileValidator::Firmware { expected_len } => {
+            total_written == expected_len
+                && header_checked
+                && validate_written_firmware(dir, target.as_str(), expected_len)
+        }
+    };
+    if !post_valid {
+        let _ = remove_file_reclaiming_clusters(dir, target.as_str());
+        return UploadWrite::Finished(Err(UploadStatus::InvalidFormat));
+    }
+    UploadWrite::Finished(Ok(target))
 }
 
 /// Find an existing file with the same VFAT name or a free deterministic 8.3
@@ -835,54 +1464,51 @@ fn resolve_upload_target<
     const MAX_FILES: usize,
     const MAX_VOLUMES: usize,
 >(
-    books: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    begin: &UploadBegin,
-) -> Option<UploadTarget>
+    dir: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    initial_name: &str,
+    long_name: &str,
+    alias_fn: fn(&str, u16) -> UploadName,
+) -> Result<UploadName, UploadStatus>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    use core::fmt::Write;
-
-    if begin.long_name.is_empty() {
-        return None;
+    if long_name.is_empty() {
+        return Err(UploadStatus::InvalidFormat);
     }
     for probe in 0..=u16::MAX {
         let candidate = if probe == 0 {
-            begin.name.clone()
+            let mut s = UploadName::new();
+            let _ = s.push_str(initial_name);
+            s
         } else {
-            upload_short_alias(begin.long_name.as_str(), probe)
+            alias_fn(long_name, probe)
         };
-        let candidate_sfn =
-            embedded_sdmmc::ShortFileName::create_from_str(candidate.as_str()).ok()?;
-        let mut exact_name = UploadName::new();
+        let candidate_sfn = embedded_sdmmc::ShortFileName::create_from_str(candidate.as_str())
+            .map_err(|_| UploadStatus::InvalidFormat)?;
+        let mut exact_exists = false;
         let mut candidate_taken = false;
         let mut lfn_storage = [0u8; 192];
         let mut lfn_buffer = embedded_sdmmc::LfnBuffer::new(&mut lfn_storage);
-        books
-            .iterate_dir_lfn(&mut lfn_buffer, |entry, long_name| {
-                if entry.attributes.is_directory() || entry.attributes.is_volume() {
-                    return;
-                }
-                candidate_taken |= entry.name == candidate_sfn;
-                if long_name.is_some_and(|name| name.eq_ignore_ascii_case(begin.long_name.as_str()))
-                {
-                    exact_name.clear();
-                    let _ = write!(exact_name, "{}", entry.name);
-                }
-            })
-            .ok()?;
-        if !exact_name.is_empty() {
-            // Safe first phase of replacement: never truncate the current
-            // book. The browser gets a failed upload and the original plus
-            // all cache artifacts remain untouched.
-            return None;
+        dir.iterate_dir_lfn(&mut lfn_buffer, |entry, entry_lfn| {
+            if entry.attributes.is_directory() || entry.attributes.is_volume() {
+                return;
+            }
+            candidate_taken |= entry.name == candidate_sfn;
+            if entry_lfn.is_some_and(|name| name.eq_ignore_ascii_case(long_name)) {
+                exact_exists = true;
+            }
+        })
+        .map_err(|_| UploadStatus::StorageError)?;
+        if exact_exists {
+            // Never truncate an existing file on name collision.
+            return Err(UploadStatus::AlreadyExists);
         }
         if !candidate_taken {
-            return Some(UploadTarget { name: candidate });
+            return Ok(candidate);
         }
     }
-    None
+    Err(UploadStatus::StorageError)
 }
 
 /// Consumes one file's worth of chunks without a file to write into.
@@ -923,9 +1549,9 @@ async fn recycle(chunk: UploadChunk) {
     }
 }
 
-/// Setup failed: answer every upload or removal with failure until the
-/// session's Exit or a Sleep. Removals send no chunks, so they are answered
-/// at once; waiting for chunks there deadlocked the web server.
+/// Setup failed: answer every upload, list, or removal with failure until the
+/// session's Exit or a Sleep so the HTTP server never deadlocks or leaks a
+/// loaned buffer.
 async fn refuse_uploads_until_exit() -> UploadSessionExit {
     loop {
         match select(
@@ -934,11 +1560,29 @@ async fn refuse_uploads_until_exit() -> UploadSessionExit {
         )
         .await
         {
-            Either::First(begin) if begin.delete => UPLOAD_RESULTS.send(false).await,
-            Either::First(_) => match drain_until_end().await {
-                Ok(()) => UPLOAD_RESULTS.send(false).await,
-                Err(exit) => return exit,
-            },
+            Either::First(begin) if begin.is_list() => {
+                let chunk = match next_upload_chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(exit) => return exit,
+                };
+                if let Some(buffer) = chunk.buffer {
+                    LIST_CHUNKS
+                        .send(ListChunk {
+                            buffer,
+                            len: 0,
+                            last: true,
+                            ok: false,
+                        })
+                        .await;
+                }
+            }
+            Either::First(begin) if begin.expects_upload_chunks() => {
+                match drain_until_end().await {
+                    Ok(()) => UPLOAD_RESULTS.send(UploadStatus::StorageError).await,
+                    Err(exit) => return exit,
+                }
+            }
+            Either::First(_) => UPLOAD_RESULTS.send(UploadStatus::StorageError).await,
             Either::Second(Either::First(())) => return UploadSessionExit::Wireless,
             Either::Second(Either::Second(DisplayCommand::Sleep)) => {
                 return UploadSessionExit::Sleep
