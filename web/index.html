@@ -1041,13 +1041,17 @@
   const textDecoder = new TextDecoder("utf-8");
   const textEncoder = new TextEncoder();
 
+  const MAX_DROPPED_EPUBS = 8;
+
   let WIDTH = 800, HEIGHT = 480;
   let currentDevice = "x4";
   let wasm = null;
   let seq = 0;
   let busy = false;
   let queued = null;
-  let lastEpubBytes = null;
+  let refreshToken = 0;
+  let switchSeq = 0;
+  const droppedEpubs = [];
 
   // Offscreen canvases resized whenever panel geometry changes (X4 800x480 vs X3 792x528).
   const page = document.createElement("canvas");
@@ -1128,17 +1132,17 @@
   const frame = () =>
     new Uint8ClampedArray(wasm.memory.buffer, wasm.x4_frame_ptr(), WIDTH * HEIGHT * 4);
 
-  function putInverted(pixels) {
+  function putInverted(pixels, w, h) {
     const inv = new Uint8ClampedArray(pixels);
     for (let i = 0; i < inv.length; i += 4) {
       inv[i] = 255 - inv[i]; inv[i + 1] = 255 - inv[i + 1]; inv[i + 2] = 255 - inv[i + 2];
     }
-    ctx.putImageData(new ImageData(inv, WIDTH, HEIGHT), 0, 0);
+    ctx.putImageData(new ImageData(inv, w, h), 0, 0);
     present();
   }
 
-  function putFinal(pixels) {
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), WIDTH, HEIGHT), 0, 0);
+  function putFinal(pixels, w, h) {
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0);
     if (ghosting) {
       ctx.globalAlpha = 0.035;
       ctx.drawImage(ghost, 0, 0);
@@ -1149,47 +1153,64 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  function cancelRefresh() {
+    refreshToken++;
+    busy = false;
+    queued = null;
+    led.classList.remove("on");
+  }
+
   // mode: 1 full (~3.5 s real; abridged here), 2 fast (421 ms), 3 fast-clean.
   async function refresh(mode) {
     if (!wasm) return;
+    const token = ++refreshToken;
+    const w = WIDTH, h = HEIGHT;
     const pixels = new Uint8ClampedArray(frame());
     busy = true;
     led.classList.add("on");
     try {
       if (reduceMotion) {
         ghosting = false;
-        putFinal(pixels);
+        putFinal(pixels, w, h);
       } else if (mode === 2) {
         workCtx.drawImage(page, 0, 0);
         ghostCtx.drawImage(work, 0, 0);
         ghosting = true;
-        putFinal(pixels);
+        putFinal(pixels, w, h);
         await sleep(420);
+        if (token !== refreshToken) return;
       } else {
         const flashes = mode === 1 ? 3 : 1;
         for (let i = 0; i < flashes; i++) {
-          putInverted(pixels);
+          if (token !== refreshToken) return;
+          putInverted(pixels, w, h);
           await sleep(150);
+          if (token !== refreshToken) return;
           ctx.fillStyle = "#161614";
-          ctx.fillRect(0, 0, WIDTH, HEIGHT);
+          ctx.fillRect(0, 0, w, h);
           present();
           await sleep(120);
+          if (token !== refreshToken) return;
           ctx.fillStyle = "#eeece2";
-          ctx.fillRect(0, 0, WIDTH, HEIGHT);
+          ctx.fillRect(0, 0, w, h);
           present();
           await sleep(120);
+          if (token !== refreshToken) return;
         }
         ghosting = false;
-        putFinal(pixels);
+        putFinal(pixels, w, h);
         await sleep(160);
+        if (token !== refreshToken) return;
       }
     } finally {
-      led.classList.remove("on");
-      busy = false;
-      if (queued !== null) {
-        const next = queued;
-        queued = null;
-        press(next);
+      if (token === refreshToken) {
+        led.classList.remove("on");
+        busy = false;
+        if (queued !== null) {
+          const next = queued;
+          queued = null;
+          press(next);
+        }
       }
     }
   }
@@ -1220,7 +1241,8 @@
   const studioFaces = [null, null, null, null];
   const wasmCache = {};
 
-  async function loadDeviceWasm(dev, carrySnapshot) {
+  async function loadDeviceWasm(dev, carry) {
+    const mySwitch = ++switchSeq;
     const file = WASM_FILES[dev];
     let mod = wasmCache[dev];
     if (!mod) {
@@ -1232,7 +1254,13 @@
       });
       wasmCache[dev] = mod;
     }
+    if (mySwitch !== switchSeq) return;
     const instance = await WebAssembly.instantiate(mod);
+    if (mySwitch !== switchSeq) return;
+
+    // Abort any in-flight refresh sized for the previous panel before swapping geometry.
+    cancelRefresh();
+
     wasm = instance.exports;
     currentDevice = dev;
     wasm.x4_boot();
@@ -1243,8 +1271,14 @@
     device.classList.toggle("is-x3", dev === "x3");
     device.setAttribute("aria-label", `Simulated Xteink ${dev.toUpperCase()} e-reader`);
 
+    // Mount all previously dropped EPUBs onto the virtual shelf *before* restoring
+    // snapshot state so active book, view, chapter, and page stay intact.
+    for (const entry of droppedEpubs) {
+      withWasmBytes(entry.bytes, (ptr, len) => wasm.x4_mount_epub(ptr, len));
+    }
+
     // Restore settings & shelf position.
-    let snapToRestore = carrySnapshot;
+    let snapToRestore = carry ? carry.snap : null;
     if (!snapToRestore) {
       try {
         const saved = JSON.parse(localStorage.getItem(SAVE_KEY));
@@ -1256,6 +1290,9 @@
     if (snapToRestore) {
       wasm.x4_restore(...snapToRestore);
     }
+    if (carry && wasm.x4_set_view) {
+      wasm.x4_set_view(carry.view, carry.selection, carry.sleeping);
+    }
     syncDeviceOrientation(new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)[3]);
 
     // Re-hydrate Font Studio faces into the fresh WASM instance.
@@ -1265,13 +1302,8 @@
       }
     }
 
-    // Re-mount last user-dropped EPUB if one was open so X4 vs X3 comparison is instant.
-    if (lastEpubBytes) {
-      loadEpubBytes(lastEpubBytes, null, true);
-    } else {
-      seq = wasm.x4_frame_seq();
-      refresh(wasm.x4_last_refresh() || 1);
-    }
+    seq = wasm.x4_frame_seq();
+    refresh(wasm.x4_last_refresh() || 1);
   }
 
   function loadEpubBytes(bytes, filename, silent = false) {
@@ -1279,11 +1311,20 @@
     if (!silent) setEmuNote(`Opening ${filename || "EPUB"}…`);
     const ok = withWasmBytes(bytes, (ptr, len) => wasm.x4_load_epub(ptr, len));
     if (ok) {
-      lastEpubBytes = bytes;
       const title = readWasmString(wasm.x4_epub_title_ptr, wasm.x4_epub_title_len);
       const author = readWasmString(wasm.x4_epub_author_ptr, wasm.x4_epub_author_len);
+      const key = `${title}\0${author}`;
+      const existing = droppedEpubs.findIndex((e) => e.key === key);
+      if (existing >= 0) {
+        droppedEpubs[existing] = { key, bytes };
+      } else if (droppedEpubs.length >= MAX_DROPPED_EPUBS) {
+        droppedEpubs[droppedEpubs.length - 1] = { key, bytes };
+      } else {
+        droppedEpubs.push({ key, bytes });
+      }
       const byline = author ? ` by ${author}` : "";
       setEmuNote(`Opened “${title}”${byline} on ${currentDevice.toUpperCase()} (${WIDTH}×${HEIGHT}) — also added to Library.`);
+      cancelRefresh();
       seq = wasm.x4_frame_seq();
       refresh(wasm.x4_last_refresh() || 3);
       save();
@@ -1306,17 +1347,21 @@
   // Device switcher buttons
   const emuDevBtns = document.querySelectorAll("[data-emu-dev]");
   emuDevBtns.forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", async (event) => {
+      if (event.detail > 0) event.currentTarget.blur();
       const target = btn.dataset.emuDev;
       if (target === currentDevice || !wasm) return;
-      const carry = [...new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)];
+      const carry = {
+        snap: [...new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)],
+        view: wasm.x4_view ? wasm.x4_view() : 0,
+        selection: wasm.x4_selection ? wasm.x4_selection() : 0,
+        sleeping: wasm.x4_sleeping ? wasm.x4_sleeping() : 0,
+      };
       emuDevBtns.forEach((b) => b.classList.toggle("on", b.dataset.emuDev === target));
       setEmuNote(`Switching to Xteink ${target.toUpperCase()}…`);
       try {
         await loadDeviceWasm(target, carry);
-        if (!lastEpubBytes) {
-          setEmuNote(`Previewing Xteink ${target.toUpperCase()} (${WIDTH}×${HEIGHT}).`);
-        }
+        setEmuNote(`Previewing Xteink ${target.toUpperCase()} (${WIDTH}×${HEIGHT}).`);
       } catch (err) {
         console.error("Failed to switch device", err);
         emuDevBtns.forEach((b) => b.classList.toggle("on", b.dataset.emuDev === currentDevice));
@@ -1327,10 +1372,16 @@
 
   // EPUB file picker & drag-and-drop onto device shell
   const epubInput = document.getElementById("epub-file");
-  document.getElementById("open-epub-btn").addEventListener("click", () => epubInput.click());
+  const openEpubBtn = document.getElementById("open-epub-btn");
+  openEpubBtn.addEventListener("click", (event) => {
+    if (event.detail > 0) event.currentTarget.blur();
+    epubInput.click();
+  });
   epubInput.addEventListener("change", () => {
     if (epubInput.files[0]) handleEpubFile(epubInput.files[0]);
     epubInput.value = "";
+    epubInput.blur();
+    if (document.activeElement === openEpubBtn) openEpubBtn.blur();
   });
 
   let dragDepth = 0;
@@ -1422,6 +1473,7 @@
   let previewMode = 0;
   let previewDevice = "x4";
   let previewRaf = 0;
+  let fontNameAutoFilled = false;
 
   function setFontStatus(msg, isError = false) {
     fontStatus.textContent = msg;
@@ -1512,9 +1564,12 @@
     slot.classList.add("filled");
     const kb = Math.round(bytes.length / 1024);
     label.textContent = `${file.name} (${kb} KB)`;
-    if (style === 0 && !fontNameInput.value.trim()) {
+    if (style === 0 && (!fontNameInput.value.trim() || fontNameAutoFilled)) {
       const detected = readWasmString(wasm.x4_font_name_ptr, wasm.x4_font_name_len);
-      if (detected) fontNameInput.value = detected;
+      if (detected) {
+        fontNameInput.value = detected;
+        fontNameAutoFilled = true;
+      }
     }
     setFontStatus("");
     updateNameCounter();
@@ -1528,6 +1583,10 @@
     const label = document.querySelector(`[data-label="${style}"]`);
     slot.classList.remove("filled");
     label.textContent = DEFAULT_SLOT_LABELS[style];
+    if (style === 0 && fontNameAutoFilled) {
+      fontNameInput.value = "";
+      fontNameAutoFilled = false;
+    }
     updateNameCounter();
     scheduleFontPreview();
   }
@@ -1575,6 +1634,7 @@
   });
 
   fontNameInput.addEventListener("input", () => {
+    fontNameAutoFilled = false;
     updateNameCounter();
     scheduleFontPreview();
   });

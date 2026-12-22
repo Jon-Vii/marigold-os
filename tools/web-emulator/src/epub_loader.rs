@@ -15,8 +15,8 @@ use proto::cache::BlockRecord;
 use proto::epub::{
     for_each_stylesheet_href, image_alt_text, load_epub_package, parse_css,
     parse_epub2_ncx_to_sink, parse_epub3_nav_to_sink, strip_fragment, xhtml_blocks_to_sink,
-    CssRules, EpubTocSink, TocError, XhtmlBlockSink, XhtmlError, ZipArchive, ZipInflateScratch,
-    CSS_SCRATCH_BYTES,
+    CssRules, EpubTocSink, TocError, Token, XhtmlBlockSink, XhtmlError, XmlCursor, ZipArchive,
+    ZipInflateScratch, CSS_SCRATCH_BYTES,
 };
 use proto::hyphen::{word_breaks, Hyphenation, WordBreak, MAX_WORD_BREAKS};
 use proto::image::dither::Ditherer;
@@ -32,7 +32,7 @@ use ui::reading::{
     MAX_HYPHEN_RUN, READER_WRAP_SAFETY,
 };
 
-use crate::books::{Block, BookStore, Chapter};
+use crate::books::{Block, BookStore, Chapter, MAX_BOOK_BLOCKS};
 
 /// One probed image entry from the EPUB archive.
 #[derive(Clone)]
@@ -201,6 +201,9 @@ impl LoadedEpub {
         let mut css_file_cache: HashMap<String, String> = HashMap::new();
 
         for (spine_idx, spine_path) in spine_paths.iter().enumerate() {
+            if blocks.len() >= MAX_BOOK_BLOCKS {
+                break;
+            }
             let Some(xhtml_bytes) = read_zip_entry(&zip, spine_path) else {
                 continue;
             };
@@ -468,19 +471,59 @@ fn read_zip_entry(zip: &ZipArchive<'_>, path: &str) -> Option<Vec<u8>> {
 }
 
 fn find_opf_path(container_xml: &str) -> Option<String> {
-    // Simple attribute scan for full-path="..." inside <rootfile ...>.
-    let lower = container_xml.to_ascii_lowercase();
-    let idx = lower.find("full-path")?;
-    let after = &container_xml[idx + "full-path".len()..];
-    let eq = after.find('=')?;
-    let rest = after[eq + 1..].trim_start();
-    let quote = rest.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
+    let mut cursor = XmlCursor::new(container_xml);
+    while let Some(token) = cursor.next_token() {
+        let Token::Start(tag) = token else {
+            continue;
+        };
+        let tag_end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let name = &tag[..tag_end];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if !local.eq_ignore_ascii_case("rootfile") {
+            continue;
+        }
+        let attrs = &tag[tag_end..];
+        if let Some(path) = parse_xml_attr(attrs, "full-path") {
+            return Some(path);
+        }
     }
-    let body = &rest[1..];
-    let end = body.find(quote as char)?;
-    Some(body[..end].to_string())
+    None
+}
+
+fn parse_xml_attr(mut attrs: &str, target: &str) -> Option<String> {
+    while !attrs.is_empty() {
+        attrs = attrs.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        if attrs.is_empty() {
+            break;
+        }
+        let name_end = attrs
+            .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+            .unwrap_or(attrs.len());
+        let name = &attrs[..name_end];
+        attrs = attrs[name_end..].trim_start();
+        let Some(after_eq) = attrs.strip_prefix('=') else {
+            continue;
+        };
+        let rest = after_eq.trim_start();
+        let Some(quote) = rest.as_bytes().first().copied() else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            break;
+        }
+        let body = &rest[1..];
+        let Some(end) = body.find(quote as char) else {
+            break;
+        };
+        let value = &body[..end];
+        attrs = &body[end + 1..];
+        if name.eq_ignore_ascii_case(target) {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 fn resolve_zip_path(base_file: &str, href: &str) -> String {
@@ -648,6 +691,7 @@ impl<'a> EpubBlockSink<'a> {
             style: FontStyle::Regular,
             page_break_before: false,
             paragraph_end: true,
+            paragraph_start: false,
         });
     }
 
@@ -712,6 +756,9 @@ impl<'a> EpubBlockSink<'a> {
         );
         let line_count = lines.len();
         for (idx, (line_text, open_style)) in lines.into_iter().enumerate() {
+            if self.blocks.len() >= MAX_BOOK_BLOCKS {
+                break;
+            }
             let is_last = idx + 1 == line_count;
             self.blocks.push(Block {
                 record: BlockRecord {
@@ -727,6 +774,7 @@ impl<'a> EpubBlockSink<'a> {
                 style: open_style,
                 page_break_before: false,
                 paragraph_end: is_last,
+                paragraph_start: idx == 0 && first_indent > 0,
             });
         }
     }
@@ -845,9 +893,12 @@ fn tokenize_paragraph(
     settings: TypeSettings,
     hyphenation: Hyphenation,
     allow_hyphenation: bool,
+    max_width: i16,
+    first_line_limit: i16,
 ) -> Vec<Atom> {
-    // First, group contiguous non-whitespace characters across adjacent inline
-    // style spans into whole words so e.g. `<i>foo</i>,` stays one token!
+    // Group contiguous non-ASCII-whitespace characters across adjacent inline
+    // style spans into whole words so `<i>foo</i>,` and U+00A0 (`&nbsp;`)
+    // stay glued, matching `fw/src/block_sink.rs`.
     struct WordPiece {
         style: FontStyle,
         text: String,
@@ -858,7 +909,7 @@ fn tokenize_paragraph(
     for span in spans {
         let mut piece = String::new();
         for ch in span.text.chars() {
-            if ch.is_whitespace() {
+            if ch.is_ascii_whitespace() {
                 if !piece.is_empty() {
                     current_word.push(WordPiece {
                         style: span.style,
@@ -885,6 +936,13 @@ fn tokenize_paragraph(
 
     let mut atoms: Vec<Atom> = Vec::new();
     for word in words {
+        let chunk_limit = if atoms.is_empty() {
+            first_line_limit
+        } else {
+            max_width
+        }
+        .max(32);
+
         // Single-style words can be split at hyphenation points for Knuth-Plass!
         if allow_hyphenation && word.len() == 1 {
             let style = word[0].style;
@@ -901,31 +959,59 @@ fn tokenize_paragraph(
                     }
                     let slice = &text[pos..brk.head_end];
                     let w = styled_text_ink_width(slice, settings, style);
-                    atoms.push(Atom {
-                        text: slice.to_string(),
-                        opening_style: style,
-                        closing_style: style,
-                        width: w,
-                        space_before: if pos == 0 { space_w } else { 0 },
-                        trailing_hyphen: brk.hyphen,
-                        is_hyphen_break: true,
-                        hyphen_width: if brk.hyphen { hyph_w } else { 0 },
-                    });
+                    let space = if pos == 0 { space_w } else { 0 };
+                    if w + if brk.hyphen { hyph_w } else { 0 } > chunk_limit {
+                        push_char_broken_atoms(
+                            &mut atoms,
+                            &[(style, slice)],
+                            settings,
+                            space,
+                            chunk_limit,
+                            brk.hyphen,
+                            true,
+                            if brk.hyphen { hyph_w } else { 0 },
+                        );
+                    } else {
+                        atoms.push(Atom {
+                            text: slice.to_string(),
+                            opening_style: style,
+                            closing_style: style,
+                            width: w,
+                            space_before: space,
+                            trailing_hyphen: brk.hyphen,
+                            is_hyphen_break: true,
+                            hyphen_width: if brk.hyphen { hyph_w } else { 0 },
+                        });
+                    }
                     pos = brk.tail_start;
                 }
                 if pos < text.len() {
                     let slice = &text[pos..];
                     let w = styled_text_ink_width(slice, settings, style);
-                    atoms.push(Atom {
-                        text: slice.to_string(),
-                        opening_style: style,
-                        closing_style: style,
-                        width: w,
-                        space_before: if pos == 0 { space_w } else { 0 },
-                        trailing_hyphen: false,
-                        is_hyphen_break: false,
-                        hyphen_width: 0,
-                    });
+                    let space = if pos == 0 { space_w } else { 0 };
+                    if w > chunk_limit {
+                        push_char_broken_atoms(
+                            &mut atoms,
+                            &[(style, slice)],
+                            settings,
+                            space,
+                            chunk_limit,
+                            false,
+                            false,
+                            0,
+                        );
+                    } else {
+                        atoms.push(Atom {
+                            text: slice.to_string(),
+                            opening_style: style,
+                            closing_style: style,
+                            width: w,
+                            space_before: space,
+                            trailing_hyphen: false,
+                            is_hyphen_break: false,
+                            hyphen_width: 0,
+                        });
+                    }
                 }
                 continue;
             }
@@ -946,18 +1032,100 @@ fn tokenize_paragraph(
         }
         let width = styled_text_ink_width(&encoded, settings, opening_style);
         let space_before = word_space_width(settings, opening_style);
-        atoms.push(Atom {
-            text: encoded,
-            opening_style,
-            closing_style,
-            width,
-            space_before,
-            trailing_hyphen: false,
-            is_hyphen_break: false,
-            hyphen_width: 0,
-        });
+        if width > chunk_limit {
+            let slices: Vec<(FontStyle, &str)> =
+                word.iter().map(|p| (p.style, p.text.as_str())).collect();
+            push_char_broken_atoms(
+                &mut atoms,
+                &slices,
+                settings,
+                space_before,
+                chunk_limit,
+                false,
+                false,
+                0,
+            );
+        } else {
+            atoms.push(Atom {
+                text: encoded,
+                opening_style,
+                closing_style,
+                width,
+                space_before,
+                trailing_hyphen: false,
+                is_hyphen_break: false,
+                hyphen_width: 0,
+            });
+        }
     }
     atoms
+}
+
+/// Character-break an unbreakable token wider than `max_width` (such as a long
+/// URL) so no single line overflows the right margin.
+#[allow(clippy::too_many_arguments)]
+fn push_char_broken_atoms(
+    atoms: &mut Vec<Atom>,
+    parts: &[(FontStyle, &str)],
+    settings: TypeSettings,
+    first_space_before: i16,
+    max_width: i16,
+    last_trailing_hyphen: bool,
+    last_is_hyphen_break: bool,
+    last_hyphen_width: i16,
+) {
+    let mut chars: Vec<(FontStyle, char)> = Vec::new();
+    for &(style, text) in parts {
+        for ch in text.chars() {
+            chars.push((style, ch));
+        }
+    }
+    if chars.is_empty() {
+        return;
+    }
+
+    let mut idx = 0usize;
+    let mut is_first = true;
+    while idx < chars.len() {
+        let opening_style = chars[idx].0;
+        let mut cur_style = opening_style;
+        let mut chunk = String::new();
+        let mut chunk_w = 0i16;
+        let mut closing_style = opening_style;
+
+        while idx < chars.len() {
+            let (st, ch) = chars[idx];
+            let mut candidate = chunk.clone();
+            if st != cur_style {
+                candidate.push(STYLE_MARKER);
+                candidate.push(style_marker_code(st));
+            }
+            candidate.push(ch);
+            let w = styled_text_ink_width(&candidate, settings, opening_style);
+            if !chunk.is_empty() && w > max_width {
+                break;
+            }
+            chunk = candidate;
+            chunk_w = w;
+            cur_style = st;
+            closing_style = st;
+            idx += 1;
+        }
+
+        let is_last = idx >= chars.len();
+        atoms.push(Atom {
+            text: chunk,
+            opening_style,
+            closing_style,
+            width: chunk_w,
+            space_before: if is_first { first_space_before } else { 0 },
+            trailing_hyphen: is_last && last_trailing_hyphen,
+            // Allow breaking between character-split chunks so Knuth-Plass wraps cleanly.
+            is_hyphen_break: if is_last { last_is_hyphen_break } else { true },
+            hyphen_width: if is_last { last_hyphen_width } else { 0 },
+        });
+        is_first = false;
+    }
 }
 
 fn break_paragraph_knuth_plass(
@@ -968,7 +1136,15 @@ fn break_paragraph_knuth_plass(
     justified: bool,
     hyphenation: Hyphenation,
 ) -> Vec<(String, FontStyle)> {
-    let atoms = tokenize_paragraph(spans, settings, hyphenation, justified);
+    let first_line_limit = (max_width - first_indent).max(32);
+    let atoms = tokenize_paragraph(
+        spans,
+        settings,
+        hyphenation,
+        justified,
+        max_width,
+        first_line_limit,
+    );
     let n = atoms.len();
     if n == 0 {
         return Vec::new();

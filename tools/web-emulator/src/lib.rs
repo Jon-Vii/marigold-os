@@ -110,6 +110,46 @@ impl WebEmulator {
         SHELF.len() + self.epubs.len()
     }
 
+    /// Parse a dropped `.epub` byte slice and mount it onto the virtual shelf
+    /// without changing the active view, book, chapter, or page.
+    fn mount_epub(&mut self, bytes: Vec<u8>) -> Result<u16, String> {
+        self.last_epub_error.clear();
+        let loaded = LoadedEpub::from_bytes(bytes)?;
+        self.last_epub_title = loaded.title.clone();
+        self.last_epub_author = loaded.author.clone();
+
+        // Replace an existing dropped book with the same title/author, or append up to cap.
+        let custom_idx = if let Some(existing) = self
+            .epubs
+            .iter()
+            .position(|e| e.title == loaded.title && e.author == loaded.author)
+        {
+            self.epubs[existing] = loaded;
+            existing
+        } else if self.epubs.len() >= MAX_DROPPED_EPUBS {
+            let last = self.epubs.len() - 1;
+            self.epubs[last] = loaded;
+            last
+        } else {
+            self.epubs.push(loaded);
+            self.epubs.len() - 1
+        };
+
+        let book_index = (SHELF.len() + custom_idx) as u16;
+        if self.store_book == Some(book_index) {
+            self.store = None;
+            self.store_book = None;
+            self.load_status = LoadStatus::Empty;
+        }
+        self.state = self.state.apply_library_event(
+            self.ctx,
+            LibraryEvent::Scanned {
+                count: self.shelf_len() as u16,
+            },
+        );
+        Ok(book_index)
+    }
+
     /// Parse a dropped `.epub` byte slice, mount it onto the virtual shelf,
     /// and open it directly in the reader view.
     fn load_epub(&mut self, bytes: Vec<u8>) -> Result<(), String> {
@@ -123,7 +163,7 @@ impl WebEmulator {
         self.last_epub_title = loaded.title.clone();
         self.last_epub_author = loaded.author.clone();
 
-        // Replace an existing dropped book with the same title, or append up to cap.
+        // Replace an existing dropped book with the same title/author, or append up to cap.
         let custom_idx = if let Some(existing) = self
             .epubs
             .iter()
@@ -160,6 +200,35 @@ impl WebEmulator {
         self.state.view = AppView::Reading;
         self.render(RenderKind::Page);
         Ok(())
+    }
+
+    fn set_view_state(&mut self, view: u32, selection: u32, sleeping: bool) {
+        self.state.view = match view {
+            0 => AppView::Home,
+            1 => AppView::Library,
+            2 => AppView::Reading,
+            3 => AppView::Chapters,
+            4 => AppView::Wireless,
+            5 => AppView::Settings,
+            6 => AppView::FirmwareUpdate,
+            _ => AppView::Home,
+        };
+        let max_sel = match self.state.view {
+            AppView::Library => self.shelf_len().saturating_sub(1),
+            AppView::Chapters => self
+                .store
+                .as_ref()
+                .map(|s| s.chapters.len().saturating_sub(1))
+                .unwrap_or(0),
+            _ => u16::MAX as usize,
+        };
+        self.state.selection = (selection as usize).min(max_sel) as u16;
+        self.sleeping = sleeping;
+        if sleeping {
+            self.render_sleep();
+        } else {
+            self.render(RenderKind::Page);
+        }
     }
 
     fn input(&mut self, button: Button, now: f64) {
@@ -287,6 +356,12 @@ impl WebEmulator {
 
     fn finish_open(&mut self, book_index: u16) {
         self.hydrate_book_metadata(book_index);
+        if let Some(store) = self.store.as_ref() {
+            let last_page = store.page_count().saturating_sub(1);
+            if self.state.page > last_page {
+                self.state.page = last_page;
+            }
+        }
         self.apply_loaded_metadata(book_index);
         self.render(RenderKind::Page);
     }
@@ -381,6 +456,12 @@ impl WebEmulator {
             },
         );
         self.hydrate_book_metadata(book_index);
+        if let Some(store) = self.store.as_ref() {
+            let last_page = store.page_count().saturating_sub(1);
+            if self.state.page > last_page {
+                self.state.page = last_page;
+            }
+        }
         self.apply_loaded_metadata(book_index);
         self.render(RenderKind::Page);
     }
@@ -757,6 +838,45 @@ pub extern "C" fn x4_restore(
         alignment,
         margins,
     ]);
+}
+
+#[no_mangle]
+pub extern "C" fn x4_view() -> u32 {
+    emulator().state.view as u32
+}
+
+#[no_mangle]
+pub extern "C" fn x4_selection() -> u32 {
+    u32::from(emulator().state.selection)
+}
+
+#[no_mangle]
+pub extern "C" fn x4_set_view(view: u32, selection: u32, sleeping: u32) {
+    emulator().set_view_state(view, selection, sleeping != 0);
+}
+
+/// Mount a dropped `.epub` file onto the virtual shelf without changing the
+/// active view, book, chapter, or page (used when preserving dropped books
+/// across X4 <-> X3 switches before `x4_restore`).
+/// Returns `1` on success, `0` on error (see `x4_epub_error_ptr`/`len`).
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, `ptr..ptr.add(len)` must be valid for reads.
+#[no_mangle]
+pub unsafe extern "C" fn x4_mount_epub(ptr: *const u8, len: usize) -> u32 {
+    let emu = emulator();
+    if ptr.is_null() || len == 0 {
+        emu.last_epub_error = "Empty EPUB buffer".to_string();
+        return 0;
+    }
+    let slice = core::slice::from_raw_parts(ptr, len);
+    match emu.mount_epub(slice.to_vec()) {
+        Ok(_) => 1,
+        Err(err) => {
+            emu.last_epub_error = err;
+            0
+        }
+    }
 }
 
 /// Load a user-dropped `.epub` file from WASM linear memory, mount it onto
@@ -1512,5 +1632,332 @@ mod tests {
         emu.render(RenderKind::Page);
         assert!(emu.store_ready_for(book_idx));
         assert!(emu.store.as_ref().unwrap().page_count() >= 1);
+    }
+
+    #[test]
+    fn epub_unindented_paragraphs_stay_flush_left_at_draw_time() {
+        let png: &[u8] = include_bytes!("../../../fixtures/images/orientation-small.png");
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Indent Test</dc:title>
+    <dc:creator>Author</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img" href="plate.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let css = b".noindent { text-indent: 0; }";
+        let ch1 = br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><link rel="stylesheet" href="style.css"/></head>
+  <body>
+    <p>Opening paragraph before anything else in the book.</p>
+    <p>Second normal paragraph should receive first-line indent when drawn.</p>
+    <p class="noindent">Explicit text-indent zero paragraph must stay flush left and never overflow the right margin even on long lines of prose.</p>
+    <pre>Preformatted code line stays flush left without first-line indent.</pre>
+    <p><img src="plate.png" alt="Plate"/></p>
+    <p>Post-image paragraph must also stay flush left at draw time.</p>
+  </body>
+</html>"#;
+
+        let epub = make_stored_zip(&[
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/style.css", css),
+            ("OEBPS/ch1.xhtml", ch1),
+            ("OEBPS/plate.png", png),
+        ]);
+
+        let mut emu = WebEmulator::boot();
+        emu.load_epub(epub).expect("load epub");
+        let store = emu.store.as_ref().unwrap();
+        let page_box = ReadingBlocks::page_box(store);
+        let settings = store.type_settings();
+
+        let find_block = |needle: &str| {
+            (0..store.block_count())
+                .find(|&i| store.block_text(i).contains(needle))
+                .unwrap_or_else(|| panic!("missing block containing {needle:?}"))
+        };
+
+        let normal_idx = find_block("Second normal paragraph");
+        let noindent_idx = find_block("Explicit text-indent zero");
+        let pre_idx = find_block("Preformatted code line");
+        let post_img_idx = find_block("Post-image paragraph");
+
+        assert!(
+            ui::reading::block_first_line_indent(store, normal_idx) > 0,
+            "normal second paragraph should be indented"
+        );
+        assert_eq!(
+            ui::reading::block_first_line_indent(store, noindent_idx),
+            0,
+            "CSS text-indent: 0 paragraph must not be indented at draw time"
+        );
+        assert_eq!(
+            ui::reading::block_first_line_indent(store, pre_idx),
+            0,
+            "<pre> block must not be indented at draw time"
+        );
+        assert_eq!(
+            ui::reading::block_first_line_indent(store, post_img_idx),
+            0,
+            "post-image paragraph must not be indented at draw time"
+        );
+
+        // No wrapped text block may overflow the right margin after adding its draw-time indent.
+        let column_width = page_box.right - page_box.left;
+        for i in 0..store.block_count() {
+            let rec = store.block(i).unwrap();
+            if rec.is_image() {
+                continue;
+            }
+            let indent = ui::reading::block_first_line_indent(store, i);
+            let ink_w = ui::reading::styled_text_ink_width(
+                store.block_text(i),
+                settings,
+                store.block_style(i),
+            );
+            assert!(
+                indent + ink_w <= column_width,
+                "block {i} overflows column: indent={indent}, ink_w={ink_w}, column={column_width}, text={:?}",
+                store.block_text(i)
+            );
+        }
+    }
+
+    #[test]
+    fn mount_epub_preserves_view_book_and_page_across_restore() {
+        let make_book = |title: &str, paras: usize| {
+            let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+            let opf = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>Author</dc:creator>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#
+            );
+            let mut ch1 = format!("<html><body><h1>{title}</h1>");
+            for i in 0..paras {
+                ch1.push_str(&format!(
+                    "<p>Paragraph {i} has enough prose to span several pages cleanly across device geometry switches.</p>"
+                ));
+            }
+            ch1.push_str("</body></html>");
+            make_stored_zip(&[
+                ("META-INF/container.xml", container),
+                ("content.opf", opf.as_bytes()),
+                ("ch1.xhtml", ch1.as_bytes()),
+            ])
+        };
+
+        let epub1 = make_book("First Dropped", 35);
+        let epub2 = make_book("Second Dropped", 35);
+
+        let mut emu = WebEmulator::boot();
+        let idx1 = emu.mount_epub(epub1).expect("mount epub1");
+        let idx2 = emu.mount_epub(epub2).expect("mount epub2");
+        assert_eq!(idx1 as usize, SHELF.len());
+        assert_eq!(idx2 as usize, SHELF.len() + 1);
+        // Mounting must not hijack view or active book.
+        assert_eq!(emu.state.view, AppView::Home);
+        assert_eq!(emu.state.book_id, ReaderSource::sd(0).book_id());
+
+        // Restore directly to page 2 of epub2 in Reading view (simulating X4 -> X3 switch).
+        let mut snap = [0u32; 12];
+        snap[0] = ReaderSource::sd(idx2).book_id();
+        snap[2] = 2;
+        emu.restore(snap);
+        emu.set_view_state(AppView::Reading as u32, 0, false);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.book_id, ReaderSource::sd(idx2).book_id());
+        assert_eq!(emu.state.page, 2);
+        assert_eq!(emu.shelf_len(), SHELF.len() + 2);
+    }
+
+    #[test]
+    fn huge_block_list_caps_cleanly_at_u16_max_without_wrapping() {
+        let count = books::MAX_BOOK_BLOCKS + 50;
+        let blocks: Vec<books::Block> = (0..count)
+            .map(|i| books::Block {
+                record: proto::cache::BlockRecord {
+                    text_offset: 0,
+                    text_len: 1,
+                    line_count: 1,
+                    role: proto::text::TextRole::Body,
+                    style: proto::text::FontStyle::Regular,
+                    align: proto::text::TextAlign::Left,
+                    image_height: 0,
+                },
+                text: "x".to_string(),
+                style: display::font::FontStyle::Regular,
+                page_break_before: false,
+                paragraph_end: true,
+                paragraph_start: i == 0,
+            })
+            .collect();
+        let chapters = vec![
+            books::Chapter {
+                title: "Start".into(),
+                start_page: 0,
+            },
+            books::Chapter {
+                title: "PastCap".into(),
+                start_page: 0,
+            },
+        ];
+        let store = BookStore::from_prewrapped_blocks(
+            blocks,
+            chapters,
+            &[0, books::MAX_BOOK_BLOCKS + 10],
+            TypeSettings::DEFAULT,
+            false,
+        );
+        assert_eq!(store.block_count(), books::MAX_BOOK_BLOCKS);
+        assert_eq!(store.chapters.len(), 1);
+        assert!(store.pages.len() > 100);
+        // Verify strictly monotonic first_block (no u16 wraparound).
+        for win in store.pages.windows(2) {
+            assert!(
+                win[1].first_block > win[0].first_block,
+                "page first_block must strictly increase"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_gpos_format2_and_overflow_offsets_never_hang_or_panic() {
+        let mut interesting = std::collections::HashMap::new();
+        interesting.insert(2u16, vec![b'A' as u16]);
+        interesting.insert(3u16, vec![b'V' as u16]);
+
+        // Crafted GPOS table with LookupType 2 (PairPos Format 2 claiming 65535 x 65535 classes)
+        // and LookupType 9 (ExtensionPos with u32::MAX offset).
+        let mut gpos = Vec::new();
+        // Header (10 bytes): version 1.0, scriptList=10, featureList=10, lookupList=26
+        gpos.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        gpos.extend_from_slice(&10u16.to_be_bytes()); // scriptList
+        gpos.extend_from_slice(&10u16.to_be_bytes()); // featureList at 10
+        gpos.extend_from_slice(&26u16.to_be_bytes()); // lookupList at 26
+                                                      // FeatureList at 10 (8 bytes): 1 feature 'kern' at +8 -> offset 18
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(b"kern");
+        gpos.extend_from_slice(&8u16.to_be_bytes());
+        // Feature at 18 (8 bytes): params=0, lookupCount=2, indices=[0, 1]
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&2u16.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        assert_eq!(gpos.len(), 26);
+        // LookupList at 26: lookupCount=2, off0=6 (at 32), off1=32 (at 58)
+        gpos.extend_from_slice(&2u16.to_be_bytes());
+        gpos.extend_from_slice(&6u16.to_be_bytes());
+        gpos.extend_from_slice(&32u16.to_be_bytes());
+        // Lookup 0 at 32: type=2, flag=0, subCount=1, subOff=8 (at 40)
+        gpos.extend_from_slice(&2u16.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(&8u16.to_be_bytes());
+        // PairPos Format 2 at 40 (18 bytes): fmt=2, cov=16, vf1=4, vf2=0, cd1=16, cd2=16, c1=65535, c2=65535
+        gpos.extend_from_slice(&2u16.to_be_bytes());
+        gpos.extend_from_slice(&16u16.to_be_bytes());
+        gpos.extend_from_slice(&4u16.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&16u16.to_be_bytes());
+        gpos.extend_from_slice(&16u16.to_be_bytes());
+        gpos.extend_from_slice(&u16::MAX.to_be_bytes());
+        gpos.extend_from_slice(&u16::MAX.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(gpos.len(), 58);
+        // Lookup 1 at 58: type=9 (Extension), flag=0, subCount=1, subOff=8 (at 66)
+        gpos.extend_from_slice(&9u16.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(&8u16.to_be_bytes());
+        // ExtensionPos at 66: fmt=1, extType=2, extOff=u32::MAX (would wrap usize on wasm32)
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(&2u16.to_be_bytes());
+        gpos.extend_from_slice(&u32::MAX.to_be_bytes());
+
+        let result = font_studio::parse_gpos_table_for_test(&gpos, &interesting);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn nbsp_stays_glued_long_url_wraps_and_container_comment_ignored() {
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <!-- <rootfile full-path="WRONG/ignored.opf" media-type="application/oebps-package+xml"/> -->
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Polish Check</dc:title>
+    <dc:creator>Author</dc:creator>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let ch1 = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>
+<p>See Chapter&nbsp;1 for details at https://example.com/very/long/unbreakable/url/path/without/any/spaces/whatsoever/that/must/character/wrap/cleanly/inside/the/column/width/without/clipping.</p>
+</body></html>";
+
+        let epub = make_stored_zip(&[
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch1.xhtml", ch1.as_bytes()),
+        ]);
+
+        let mut emu = WebEmulator::boot();
+        emu.load_epub(epub)
+            .expect("container.xml comment must not break OPF loading");
+        let store = emu.store.as_ref().unwrap();
+        let all_lines: Vec<&str> = (0..store.block_count())
+            .map(|i| store.block_text(i))
+            .collect();
+        assert!(
+            all_lines.iter().any(|l| l.contains("Chapter\u{00A0}1")),
+            "U+00A0 non-breaking space must stay glued inside token: {all_lines:?}"
+        );
+        assert!(
+            all_lines.len() >= 2,
+            "overlong URL must wrap across multiple lines: {all_lines:?}"
+        );
+
+        let page_box = ReadingBlocks::page_box(store);
+        let max_col = page_box.right - page_box.left;
+        let settings = store.type_settings();
+        for i in 0..store.block_count() {
+            let indent = ui::reading::block_first_line_indent(store, i);
+            let w = ui::reading::styled_text_ink_width(
+                store.block_text(i),
+                settings,
+                store.block_style(i),
+            );
+            assert!(
+                indent + w <= max_col,
+                "line {i} overflowed column ({indent} + {w} > {max_col}): {:?}",
+                store.block_text(i)
+            );
+        }
     }
 }

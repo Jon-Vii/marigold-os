@@ -365,7 +365,8 @@ fn rasterize_glyph(face: &Face<'_>, cp: u16, size_px: u8, threshold: u8) -> Rast
 // OpenType kern + GPOS PairPos kerning extractor (matching tools/fontgen_common.py)
 
 fn read_be_u16(data: &[u8], off: usize) -> Option<u16> {
-    let b = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let b = data.get(off..end)?;
     Some(u16::from_be_bytes([b[0], b[1]]))
 }
 
@@ -374,7 +375,8 @@ fn read_be_i16(data: &[u8], off: usize) -> Option<i16> {
 }
 
 fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
-    let b = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let b = data.get(off..end)?;
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -390,113 +392,188 @@ fn parse_kern_table(data: &[u8], adjustments: &mut HashMap<(u16, u16), i16>) {
     };
     let mut pos = 4usize;
     for _ in 0..count {
-        let Some(length) = read_be_u16(data, pos + 2).map(usize::from) else {
+        let Some(length) = pos
+            .checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             break;
         };
-        let Some(coverage) = read_be_u16(data, pos + 4) else {
+        let Some(coverage) = pos.checked_add(4).and_then(|o| read_be_u16(data, o)) else {
             break;
         };
-        if length < 6 || pos.saturating_add(length) > data.len() {
+        let Some(sub_end) = pos.checked_add(length) else {
+            break;
+        };
+        if length < 6 || sub_end > data.len() {
             break;
         }
         let fmt = coverage >> 8;
         let horizontal = (coverage & 1) != 0;
         if fmt == 0 && horizontal {
-            if let Some(pair_count) = read_be_u16(data, pos + 6) {
-                let mut pair_pos = pos + 14;
-                for _ in 0..pair_count {
-                    let (Some(left), Some(right), Some(val)) = (
-                        read_be_u16(data, pair_pos),
-                        read_be_u16(data, pair_pos + 2),
-                        read_be_i16(data, pair_pos + 4),
-                    ) else {
-                        break;
-                    };
-                    if val != 0 {
-                        adjustments.insert((left, right), val);
+            if let Some(pair_count) = pos.checked_add(6).and_then(|o| read_be_u16(data, o)) {
+                if let Some(mut pair_pos) = pos.checked_add(14) {
+                    let max_pairs = sub_end.saturating_sub(pair_pos) / 6;
+                    for _ in 0..usize::from(pair_count).min(max_pairs) {
+                        let (Some(left), Some(right), Some(val)) = (
+                            read_be_u16(data, pair_pos),
+                            pair_pos.checked_add(2).and_then(|o| read_be_u16(data, o)),
+                            pair_pos.checked_add(4).and_then(|o| read_be_i16(data, o)),
+                        ) else {
+                            break;
+                        };
+                        if val != 0 {
+                            adjustments.insert((left, right), val);
+                        }
+                        pair_pos = match pair_pos.checked_add(6) {
+                            Some(next) => next,
+                            None => break,
+                        };
                     }
-                    pair_pos += 6;
                 }
             }
         }
-        pos += length;
+        pos = sub_end;
     }
 }
 
-fn parse_coverage(data: &[u8], base: usize) -> Vec<u16> {
+fn parse_coverage(
+    data: &[u8],
+    base: usize,
+    interesting_glyphs: &HashMap<u16, Vec<u16>>,
+) -> Vec<(usize, u16)> {
     let Some(fmt) = read_be_u16(data, base) else {
         return Vec::new();
     };
     let mut glyphs = Vec::new();
     if fmt == 1 {
-        let Some(count) = read_be_u16(data, base + 2) else {
+        let Some(count) = base
+            .checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             return glyphs;
         };
-        glyphs.reserve(usize::from(count).min(4096));
-        for i in 0..usize::from(count) {
-            let Some(g) = read_be_u16(data, base + 4 + i * 2) else {
+        let Some(list_start) = base.checked_add(4) else {
+            return glyphs;
+        };
+        let max_count = data.len().saturating_sub(list_start) / 2;
+        for i in 0..count.min(max_count) {
+            let Some(off) = list_start.checked_add(i * 2) else {
                 break;
             };
-            glyphs.push(g);
+            let Some(g) = read_be_u16(data, off) else {
+                break;
+            };
+            if interesting_glyphs.contains_key(&g) {
+                glyphs.push((i, g));
+            }
         }
     } else if fmt == 2 {
-        let Some(count) = read_be_u16(data, base + 2) else {
+        let Some(count) = base
+            .checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             return glyphs;
         };
-        let mut pos = base + 4;
-        for _ in 0..count {
-            let (Some(start), Some(end)) = (read_be_u16(data, pos), read_be_u16(data, pos + 2))
-            else {
+        let Some(mut pos) = base.checked_add(4) else {
+            return glyphs;
+        };
+        let max_count = data.len().saturating_sub(pos) / 6;
+        for _ in 0..count.min(max_count) {
+            let (Some(start), Some(end), Some(start_cov_idx)) = (
+                read_be_u16(data, pos),
+                pos.checked_add(2).and_then(|o| read_be_u16(data, o)),
+                pos.checked_add(4).and_then(|o| read_be_u16(data, o)),
+            ) else {
                 break;
             };
             if start <= end {
-                for g in start..=end {
-                    glyphs.push(g);
+                for &g in interesting_glyphs.keys() {
+                    if (start..=end).contains(&g) {
+                        let cov_idx = usize::from(start_cov_idx) + usize::from(g - start);
+                        glyphs.push((cov_idx, g));
+                    }
                 }
             }
-            pos += 6;
+            pos = match pos.checked_add(6) {
+                Some(next) => next,
+                None => break,
+            };
         }
     }
     glyphs
 }
 
-fn parse_class_def(data: &[u8], base: usize) -> HashMap<u16, u16> {
+fn parse_class_def(
+    data: &[u8],
+    base: usize,
+    interesting_glyphs: &HashMap<u16, Vec<u16>>,
+) -> HashMap<u16, u16> {
     let mut classes = HashMap::new();
     let Some(fmt) = read_be_u16(data, base) else {
         return classes;
     };
     if fmt == 1 {
-        let (Some(start), Some(count)) = (read_be_u16(data, base + 2), read_be_u16(data, base + 4))
+        let (Some(start), Some(count)) = (
+            base.checked_add(2).and_then(|o| read_be_u16(data, o)),
+            base.checked_add(4)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
+        ) else {
+            return classes;
+        };
+        let Some(list_start) = base.checked_add(6) else {
+            return classes;
+        };
+        let max_count = data.len().saturating_sub(list_start) / 2;
+        for i in 0..count.min(max_count) {
+            let Some(g) = start.checked_add(i as u16) else {
+                break;
+            };
+            if !interesting_glyphs.contains_key(&g) {
+                continue;
+            }
+            let Some(cls) = list_start
+                .checked_add(i * 2)
+                .and_then(|o| read_be_u16(data, o))
+            else {
+                break;
+            };
+            classes.insert(g, cls);
+        }
+    } else if fmt == 2 {
+        let Some(count) = base
+            .checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
         else {
             return classes;
         };
-        for i in 0..usize::from(count) {
-            let Some(cls) = read_be_u16(data, base + 6 + i * 2) else {
-                break;
-            };
-            if let Some(g) = start.checked_add(i as u16) {
-                classes.insert(g, cls);
-            }
-        }
-    } else if fmt == 2 {
-        let Some(count) = read_be_u16(data, base + 2) else {
+        let Some(mut pos) = base.checked_add(4) else {
             return classes;
         };
-        let mut pos = base + 4;
-        for _ in 0..count {
+        let max_count = data.len().saturating_sub(pos) / 6;
+        for _ in 0..count.min(max_count) {
             let (Some(start), Some(end), Some(cls)) = (
                 read_be_u16(data, pos),
-                read_be_u16(data, pos + 2),
-                read_be_u16(data, pos + 4),
+                pos.checked_add(2).and_then(|o| read_be_u16(data, o)),
+                pos.checked_add(4).and_then(|o| read_be_u16(data, o)),
             ) else {
                 break;
             };
             if start <= end {
-                for g in start..=end {
-                    classes.insert(g, cls);
+                for &g in interesting_glyphs.keys() {
+                    if (start..=end).contains(&g) {
+                        classes.insert(g, cls);
+                    }
                 }
             }
-            pos += 6;
+            pos = match pos.checked_add(6) {
+                Some(next) => next,
+                None => break,
+            };
         }
     }
     classes
@@ -521,7 +598,10 @@ fn read_x_advance(data: &[u8], offset: usize, fmt: u16) -> i16 {
         if bit == 2 {
             return read_be_i16(data, pos).unwrap_or(0);
         }
-        pos += 2;
+        pos = match pos.checked_add(2) {
+            Some(next) => next,
+            None => return 0,
+        };
     }
     0
 }
@@ -534,86 +614,157 @@ fn parse_gpos_pair_subtable(
 ) {
     let (Some(pos_format), Some(cov_off), Some(vf1), Some(vf2)) = (
         read_be_u16(data, sub),
-        read_be_u16(data, sub + 2).map(usize::from),
-        read_be_u16(data, sub + 4),
-        read_be_u16(data, sub + 6),
+        sub.checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from),
+        sub.checked_add(4).and_then(|o| read_be_u16(data, o)),
+        sub.checked_add(6).and_then(|o| read_be_u16(data, o)),
     ) else {
         return;
     };
     let size1 = value_record_size(vf1);
     let size2 = value_record_size(vf2);
-    let coverage = parse_coverage(data, sub + cov_off);
+    let Some(cov_base) = sub.checked_add(cov_off) else {
+        return;
+    };
+    let coverage = parse_coverage(data, cov_base, interesting_glyphs);
 
     if pos_format == 1 {
-        let Some(pair_set_count) = read_be_u16(data, sub + 8).map(usize::from) else {
+        let Some(pair_set_count) = sub
+            .checked_add(8)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             return;
         };
-        for (first_index, &first) in coverage.iter().enumerate().take(pair_set_count) {
-            if !interesting_glyphs.contains_key(&first) {
+        let Some(offsets_start) = sub.checked_add(10) else {
+            return;
+        };
+        let max_sets = data.len().saturating_sub(offsets_start) / 2;
+        let bound_sets = pair_set_count.min(max_sets);
+        let entry_size = 2 + size1 + size2;
+        for (first_index, first) in coverage {
+            if first_index >= bound_sets {
                 continue;
             }
-            let Some(ps_off) = read_be_u16(data, sub + 10 + first_index * 2).map(usize::from)
+            let Some(ps_off) = offsets_start
+                .checked_add(first_index * 2)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from)
             else {
-                break;
-            };
-            let pair_set = sub + ps_off;
-            let Some(pair_count) = read_be_u16(data, pair_set) else {
                 continue;
             };
-            let mut pos = pair_set + 2;
-            for _ in 0..pair_count {
+            let Some(pair_set) = sub.checked_add(ps_off) else {
+                continue;
+            };
+            let Some(pair_count) = read_be_u16(data, pair_set).map(usize::from) else {
+                continue;
+            };
+            let Some(mut pos) = pair_set.checked_add(2) else {
+                continue;
+            };
+            let max_pairs = data.len().saturating_sub(pos) / entry_size;
+            for _ in 0..pair_count.min(max_pairs) {
                 let Some(second) = read_be_u16(data, pos) else {
                     break;
                 };
                 if interesting_glyphs.contains_key(&second) {
-                    let value = read_x_advance(data, pos + 2, vf1);
-                    if value != 0 {
-                        adjustments.insert((first, second), value);
+                    if let Some(val_pos) = pos.checked_add(2) {
+                        let value = read_x_advance(data, val_pos, vf1);
+                        if value != 0 {
+                            adjustments.insert((first, second), value);
+                        }
                     }
                 }
-                pos += 2 + size1 + size2;
+                pos = match pos.checked_add(entry_size) {
+                    Some(next) => next,
+                    None => break,
+                };
             }
         }
     } else if pos_format == 2 {
         let (Some(cd1_off), Some(cd2_off), Some(c1_count), Some(c2_count)) = (
-            read_be_u16(data, sub + 8).map(usize::from),
-            read_be_u16(data, sub + 10).map(usize::from),
-            read_be_u16(data, sub + 12).map(usize::from),
-            read_be_u16(data, sub + 14).map(usize::from),
+            sub.checked_add(8)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
+            sub.checked_add(10)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
+            sub.checked_add(12)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
+            sub.checked_add(14)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
         ) else {
             return;
         };
-        let class_def1 = parse_class_def(data, sub + cd1_off);
-        let class_def2 = parse_class_def(data, sub + cd2_off);
+        let cell_size = size1 + size2;
+        if cell_size == 0 || c1_count == 0 || c2_count == 0 {
+            return;
+        }
+        let (Some(cd1_base), Some(cd2_base), Some(matrix_start)) = (
+            sub.checked_add(cd1_off),
+            sub.checked_add(cd2_off),
+            sub.checked_add(16),
+        ) else {
+            return;
+        };
+        if matrix_start >= data.len() {
+            return;
+        }
+        let Some(row_bytes) = c2_count.checked_mul(cell_size) else {
+            return;
+        };
+
+        let class_def1 = parse_class_def(data, cd1_base, interesting_glyphs);
+        let class_def2 = parse_class_def(data, cd2_base, interesting_glyphs);
         let mut glyphs_by_c1: HashMap<u16, Vec<u16>> = HashMap::new();
         let mut glyphs_by_c2: HashMap<u16, Vec<u16>> = HashMap::new();
-        for glyph in coverage {
-            if interesting_glyphs.contains_key(&glyph) {
-                let cls = class_def1.get(&glyph).copied().unwrap_or(0);
+        for (_, glyph) in coverage {
+            let cls = class_def1.get(&glyph).copied().unwrap_or(0);
+            if usize::from(cls) < c1_count {
                 glyphs_by_c1.entry(cls).or_default().push(glyph);
             }
         }
         for (&glyph, &cls) in &class_def2 {
-            if interesting_glyphs.contains_key(&glyph) {
+            if usize::from(cls) < c2_count {
                 glyphs_by_c2.entry(cls).or_default().push(glyph);
             }
         }
-        let cell_size = size1 + size2;
-        let mut pos = sub + 16;
-        for c1 in 0..c1_count {
-            let g1_list = glyphs_by_c1.get(&(c1 as u16));
-            for c2 in 0..c2_count {
-                if let (Some(g1s), Some(g2s)) = (g1_list, glyphs_by_c2.get(&(c2 as u16))) {
-                    let value = read_x_advance(data, pos, vf1);
-                    if value != 0 {
-                        for &first in g1s {
-                            for &second in g2s {
-                                adjustments.insert((first, second), value);
-                            }
+        // Only probe populated (c1, c2) cells for interesting kerning glyphs
+        // so corrupt c1_count/c2_count headers cannot cause an O(65535^2) DoS.
+        for (&c1, g1s) in &glyphs_by_c1 {
+            let Some(row_start) = usize::from(c1)
+                .checked_mul(row_bytes)
+                .and_then(|off| matrix_start.checked_add(off))
+            else {
+                continue;
+            };
+            if row_start >= data.len() {
+                continue;
+            }
+            for (&c2, g2s) in &glyphs_by_c2 {
+                let Some(pos) = usize::from(c2)
+                    .checked_mul(cell_size)
+                    .and_then(|off| row_start.checked_add(off))
+                else {
+                    continue;
+                };
+                if pos
+                    .checked_add(cell_size)
+                    .is_none_or(|end| end > data.len())
+                {
+                    continue;
+                }
+                let value = read_x_advance(data, pos, vf1);
+                if value != 0 {
+                    for &first in g1s {
+                        for &second in g2s {
+                            adjustments.insert((first, second), value);
                         }
                     }
                 }
-                pos += cell_size;
             }
         }
     }
@@ -633,24 +784,47 @@ fn parse_gpos_table(
     let Some(feature_count) = read_be_u16(data, fl_off).map(usize::from) else {
         return;
     };
+    let Some(fl_records_start) = fl_off.checked_add(2) else {
+        return;
+    };
+    let max_features = data.len().saturating_sub(fl_records_start) / 6;
     let mut lookup_indices: Vec<u16> = Vec::new();
-    for i in 0..feature_count {
-        let rec = fl_off + 2 + i * 6;
-        let Some(tag) = data.get(rec..rec + 4) else {
+    for i in 0..feature_count.min(max_features) {
+        let Some(rec) = fl_records_start.checked_add(i * 6) else {
+            break;
+        };
+        let Some(tag) = rec.checked_add(4).and_then(|end| data.get(rec..end)) else {
             break;
         };
         if tag != b"kern" {
             continue;
         }
-        let Some(feat_off) = read_be_u16(data, rec + 4).map(usize::from) else {
+        let Some(feat_off) = rec
+            .checked_add(4)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             continue;
         };
-        let feature = fl_off + feat_off;
-        let Some(count) = read_be_u16(data, feature + 2).map(usize::from) else {
+        let Some(feature) = fl_off.checked_add(feat_off) else {
             continue;
         };
-        for j in 0..count {
-            if let Some(idx) = read_be_u16(data, feature + 4 + j * 2) {
+        let Some(count) = feature
+            .checked_add(2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
+            continue;
+        };
+        let Some(list_start) = feature.checked_add(4) else {
+            continue;
+        };
+        let max_lookups = data.len().saturating_sub(list_start) / 2;
+        for j in 0..count.min(max_lookups) {
+            if let Some(idx) = list_start
+                .checked_add(j * 2)
+                .and_then(|o| read_be_u16(data, o))
+            {
                 lookup_indices.push(idx);
             }
         }
@@ -661,45 +835,85 @@ fn parse_gpos_table(
     let Some(lookup_count) = read_be_u16(data, ll_off).map(usize::from) else {
         return;
     };
+    let Some(ll_offsets_start) = ll_off.checked_add(2) else {
+        return;
+    };
     for lookup_index in lookup_indices {
         let idx = usize::from(lookup_index);
         if idx >= lookup_count {
             continue;
         }
-        let Some(l_off) = read_be_u16(data, ll_off + 2 + idx * 2).map(usize::from) else {
+        let Some(l_off) = ll_offsets_start
+            .checked_add(idx * 2)
+            .and_then(|o| read_be_u16(data, o))
+            .map(usize::from)
+        else {
             continue;
         };
-        let lookup = ll_off + l_off;
+        let Some(lookup) = ll_off.checked_add(l_off) else {
+            continue;
+        };
         let (Some(lookup_type), Some(subtable_count)) = (
             read_be_u16(data, lookup),
-            read_be_u16(data, lookup + 4).map(usize::from),
+            lookup
+                .checked_add(4)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from),
         ) else {
             continue;
         };
         if lookup_type != 2 && lookup_type != 9 {
             continue;
         }
-        for i in 0..subtable_count {
-            let Some(s_off) = read_be_u16(data, lookup + 6 + i * 2).map(usize::from) else {
+        let Some(sub_offsets_start) = lookup.checked_add(6) else {
+            continue;
+        };
+        let max_subs = data.len().saturating_sub(sub_offsets_start) / 2;
+        for i in 0..subtable_count.min(max_subs) {
+            let Some(s_off) = sub_offsets_start
+                .checked_add(i * 2)
+                .and_then(|o| read_be_u16(data, o))
+                .map(usize::from)
+            else {
                 break;
             };
-            let mut sub = lookup + s_off;
+            let Some(mut sub) = lookup.checked_add(s_off) else {
+                continue;
+            };
             if lookup_type == 9 {
                 let (Some(ext_fmt), Some(ext_type), Some(ext_off)) = (
                     read_be_u16(data, sub),
-                    read_be_u16(data, sub + 2),
-                    read_be_u32(data, sub + 4).map(|v| v as usize),
+                    sub.checked_add(2).and_then(|o| read_be_u16(data, o)),
+                    sub.checked_add(4)
+                        .and_then(|o| read_be_u32(data, o))
+                        .and_then(|v| usize::try_from(v).ok()),
                 ) else {
                     continue;
                 };
                 if ext_fmt != 1 || ext_type != 2 {
                     continue;
                 }
-                sub = sub.saturating_add(ext_off);
+                let Some(next) = sub.checked_add(ext_off) else {
+                    continue;
+                };
+                if next >= data.len() {
+                    continue;
+                }
+                sub = next;
             }
             parse_gpos_pair_subtable(data, sub, interesting_glyphs, adjustments);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_gpos_table_for_test(
+    data: &[u8],
+    interesting_glyphs: &HashMap<u16, Vec<u16>>,
+) -> HashMap<(u16, u16), i16> {
+    let mut adjustments = HashMap::new();
+    parse_gpos_table(data, interesting_glyphs, &mut adjustments);
+    adjustments
 }
 
 fn extract_kerning_entries(face: &Face<'_>, cps: &[u16], size_px: u8) -> Vec<(u16, u16, i16)> {
