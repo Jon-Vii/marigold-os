@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Custom Font Studio · MarigoldOS</title>
+<link rel="icon" href="marigold.svg">
+<meta name="description" content="Convert TTF or OTF typefaces into MarigoldOS .FNT packs in your browser, with live 1-bit e-ink previews for Xteink X4 and X3.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #eeece2;
+    --ink: #161614;
+    --desk: #e6ddc9;
+    --desk-deep: #d6cbb1;
+    --label: #57534a;
+    --body: "Literata", Georgia, serif;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+    --card: #f4f0e7;
+    --well: #ece6d7;
+    --line: #a29a86;
+    --prose: #433d31;
+    --mari: #cf5f0c;
+    --mari-btn1: #f5871c;
+    --mari-btn2: #de5f10;
+    --mari-edge: #a54c08;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --desk: #221d15;
+      --desk-deep: #14100a;
+      --label: #8a8375;
+      --prose: #cdc5b3;
+      --mari: #f0851c;
+      --card: #241f17;
+      --well: #191510;
+      --line: #463f31;
+    }
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { background: var(--desk); }
+  body {
+    font-family: var(--body);
+    color: var(--ink);
+    background:
+      radial-gradient(100% 60% at 50% -8%, rgba(201,138,43,.13), transparent 55%),
+      radial-gradient(125% 95% at 50% 0%, var(--desk) 52%, var(--desk-deep) 100%);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: clamp(16px, 4vw, 48px) clamp(12px, 4vw, 32px) 64px;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: var(--paper); }
+  }
+
+  header {
+    width: 100%;
+    max-width: 920px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: clamp(16px, 3vw, 32px);
+  }
+  header .name {
+    font-family: var(--body);
+    font-size: 17px;
+    color: inherit;
+    letter-spacing: .01em;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    text-decoration: none;
+  }
+  header .name:hover { color: var(--mari); }
+  header .name .mk { width: 34px; height: 34px; }
+  .topnav {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+  }
+  header .topnav a {
+    font-family: var(--body);
+    font-size: 14px;
+    color: var(--label);
+    text-decoration: none;
+    padding-bottom: 1px;
+  }
+  header .topnav a:hover, header .topnav a:focus-visible { color: var(--mari); }
+
+  .intro {
+    width: min(640px, 100%);
+    text-align: center;
+    margin: clamp(14px, 3.5vw, 34px) 0 clamp(24px, 4vw, 38px);
+  }
+  .intro h1 {
+    font-weight: 400;
+    font-size: clamp(28px, 4.6vw, 40px);
+    letter-spacing: -.01em;
+    line-height: 1.08;
+  }
+  .intro .lead {
+    margin-top: 12px;
+    color: var(--label);
+    font-size: clamp(15.5px, 2vw, 17px);
+    line-height: 1.55;
+  }
+
+  .studio {
+    width: min(720px, 100%);
+    text-align: left;
+  }
+  .flow {
+    background: var(--card);
+    border-radius: 20px;
+    padding: clamp(22px, 3.4vw, 30px);
+    box-shadow:
+      0 0 0 1px var(--line),
+      0 1px 0 rgba(255,255,255,.5) inset,
+      0 -1px 0 color-mix(in srgb, var(--line) 55%, transparent) inset,
+      0 22px 50px -30px rgba(70,50,20,.5),
+      0 3px 8px -4px rgba(70,50,20,.13);
+  }
+  .stage + .stage { margin-top: 26px; }
+  .stitle { font-size: 13px; color: var(--label); margin-bottom: 12px; }
+  .stitle .no { color: var(--mari); font-weight: 600; margin-right: 8px; }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 11px;
+    background: var(--well);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 55%, transparent);
+    gap: 2px;
+  }
+  .seg button {
+    font-family: var(--body);
+    font-size: 12.5px;
+    color: var(--label);
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    padding: 5px 11px;
+    cursor: pointer;
+    transition: .14s;
+  }
+  .seg button:hover { color: inherit; }
+  .seg button.on {
+    background: var(--card);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(40,32,18,.14), 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent);
+  }
+  @media (prefers-color-scheme: dark) {
+    .seg button.on { color: var(--paper); }
+  }
+
+  .font-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .fslot {
+    position: relative;
+    background: var(--well);
+    border-radius: 13px;
+    padding: 13px 15px;
+    border: 1.5px dashed color-mix(in srgb, var(--line) 65%, transparent);
+    cursor: pointer;
+    transition: .14s;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .fslot:hover, .fslot.drag {
+    border-color: var(--mari);
+    background: color-mix(in srgb, var(--mari) 8%, var(--well));
+  }
+  .fslot.filled {
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--mari) 55%, transparent);
+    background: color-mix(in srgb, var(--mari) 10%, var(--card));
+  }
+  .fslot-meta { min-width: 0; }
+  .fslot-meta b {
+    display: block;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .fslot-meta .req-tag,
+  .fslot-meta .opt-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    margin-left: 6px;
+    font-weight: 400;
+  }
+  .fslot-meta .req-tag { color: var(--mari); }
+  .fslot-meta .opt-tag { color: var(--label); }
+  .fslot-meta span {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fslot-clear {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 0;
+    background: color-mix(in srgb, var(--label) 16%, transparent);
+    color: inherit;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    display: none;
+    place-items: center;
+  }
+  .fslot.filled .fslot-clear { display: grid; }
+  .fslot-clear:hover { background: color-mix(in srgb, var(--mari) 25%, transparent); color: var(--mari); }
+
+  .tune-grid {
+    display: grid;
+    grid-template-columns: 1.2fr 1fr 1fr;
+    gap: 14px;
+    align-items: end;
+  }
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 12.5px;
+    color: var(--label);
+    margin-bottom: 6px;
+  }
+  .field label code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink);
+  }
+  @media (prefers-color-scheme: dark) {
+    .field label code { color: var(--paper); }
+  }
+  .field input[type="text"] {
+    width: 100%;
+    font-family: var(--body);
+    font-size: 14.5px;
+    color: inherit;
+    background: var(--well);
+    border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    border-radius: 10px;
+    padding: 9px 12px;
+    outline: none;
+  }
+  .field input[type="text"]:focus { border-color: var(--mari); }
+  .field input[type="range"] {
+    width: 100%;
+    accent-color: var(--mari);
+    cursor: pointer;
+    margin: 8px 0 4px;
+  }
+  .range-scale {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--label);
+  }
+
+  .preview-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .preview-controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .preview-frame {
+    position: relative;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--paper);
+    box-shadow:
+      0 0 0 1.5px #aaa79e,
+      0 0 0 6px #cdcbc5,
+      0 0 10px rgba(40,32,18,.22) inset;
+    margin: 6px;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .preview-empty {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    text-align: center;
+    color: #57534a;
+    font-size: 15px;
+    line-height: 1.55;
+    background: var(--paper);
+  }
+  .preview-empty[hidden] { display: none; }
+
+  .flashbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-family: var(--body);
+    font-size: 16px;
+    color: #33220a;
+    text-decoration: none;
+    background: linear-gradient(180deg, var(--mari-btn1), var(--mari-btn2));
+    border: 0;
+    border-radius: 11px;
+    padding: 13px 28px;
+    cursor: pointer;
+    box-shadow: 0 2px 0 var(--mari-edge), 0 12px 24px -14px rgba(180,86,16,.85);
+    transition: .14s;
+  }
+  .flashbtn:hover { transform: translateY(-1px); box-shadow: 0 3px 0 var(--mari-edge), 0 16px 28px -14px rgba(180,86,16,.85); }
+  .flashbtn:disabled {
+    background: var(--well);
+    color: var(--label);
+    box-shadow: none;
+    cursor: not-allowed;
+    pointer-events: none;
+    transform: none;
+  }
+  .studio-acts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .studio-status {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--label);
+  }
+  .studio-status.err { color: #b43c1a; }
+  @media (prefers-color-scheme: dark) {
+    .studio-status.err { color: #f08a62; }
+  }
+  .reset-link {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    background: none;
+    border: 0;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .reset-link:hover { color: var(--mari); }
+  .req { font-size: 12.5px; color: var(--label); margin-top: 14px; line-height: 1.55; }
+  .req code { font-family: var(--mono); font-size: 11.5px; }
+
+  .foot {
+    width: min(620px, 100%);
+    margin: 28px auto 0;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    text-align: center;
+    line-height: 2;
+  }
+  .foot a { color: var(--label); text-decoration: none; }
+  .foot a:hover { color: var(--mari); }
+
+  @media (max-width: 680px) {
+    .font-grid { grid-template-columns: 1fr; }
+    .tune-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <a class="name" href="./"><img class="mk" src="marigold.svg" alt=""> MarigoldOS</a>
+  <nav class="topnav" aria-label="Primary">
+    <a href="./">Emulator &amp; Flash</a>
+    <a href="https://github.com/Jon-Vii/marigold-os">GitHub</a>
+  </nav>
+</header>
+
+<div class="intro">
+  <h1>Custom Font Studio</h1>
+  <p class="lead">Convert a TTF or OTF typeface into a MarigoldOS .FNT pack locally in your browser.</p>
+</div>
+
+<section class="studio" aria-label="Custom Font Studio">
+  <div class="flow">
+    <div class="stage">
+      <p class="stitle"><span class="no">1</span>Drop your font files (.ttf or .otf)</p>
+      <div class="font-grid" id="font-drop-grid">
+        <div class="fslot" data-style="0" tabindex="0" role="button" aria-label="Upload Regular font file">
+          <div class="fslot-meta">
+            <b>Regular<span class="req-tag">Required</span></b>
+            <span data-label="0">Click or drop .ttf / .otf</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="0" aria-label="Clear Regular font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="0" hidden>
+        </div>
+        <div class="fslot" data-style="1" tabindex="0" role="button" aria-label="Upload Italic font file">
+          <div class="fslot-meta">
+            <b>Italic<span class="opt-tag">Optional</span></b>
+            <span data-label="1">Falls back to Regular</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="1" aria-label="Clear Italic font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="1" hidden>
+        </div>
+        <div class="fslot" data-style="2" tabindex="0" role="button" aria-label="Upload Bold font file">
+          <div class="fslot-meta">
+            <b>Bold<span class="opt-tag">Optional</span></b>
+            <span data-label="2">Falls back to Regular</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="2" aria-label="Clear Bold font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="2" hidden>
+        </div>
+        <div class="fslot" data-style="3" tabindex="0" role="button" aria-label="Upload Bold Italic font file">
+          <div class="fslot-meta">
+            <b>Bold Italic<span class="opt-tag">Optional</span></b>
+            <span data-label="3">Falls back to Bold</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="3" aria-label="Clear Bold Italic font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="3" hidden>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <p class="stitle"><span class="no">2</span>Name &amp; tune 1-bit ink threshold</p>
+      <div class="tune-grid">
+        <div class="field">
+          <label for="font-name">Display name <code id="font-name-bytes">0 / 63 B</code></label>
+          <input type="text" id="font-name" maxlength="63" placeholder="e.g. Bookerly" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="thresh-upright">Upright threshold <code id="thresh-upright-val">128</code></label>
+          <input type="range" id="thresh-upright" min="40" max="216" value="128">
+          <div class="range-scale"><span>Heavier ink</span><span>Lighter</span></div>
+        </div>
+        <div class="field">
+          <label for="thresh-italic">Italic threshold <code id="thresh-italic-val">104</code></label>
+          <input type="range" id="thresh-italic" min="40" max="216" value="104">
+          <div class="range-scale"><span>Heavier ink</span><span>Lighter</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <div class="preview-bar">
+        <p class="stitle" style="margin-bottom:0"><span class="no">3</span>Live 1-bit e-ink preview</p>
+        <div class="preview-controls">
+          <div class="seg" role="group" aria-label="Preview size mode">
+            <button type="button" class="on" data-pmode="0">All 3 sizes</button>
+            <button type="button" data-pmode="1">19 px</button>
+            <button type="button" data-pmode="2">22 px</button>
+            <button type="button" data-pmode="3">26 px</button>
+          </div>
+          <div class="seg" role="group" aria-label="Preview panel geometry">
+            <button type="button" class="on" data-pdev="x4">X4</button>
+            <button type="button" data-pdev="x3">X3</button>
+          </div>
+        </div>
+      </div>
+      <div class="preview-frame">
+        <canvas id="font-preview" width="800" height="480" role="img" aria-label="Simulated 1-bit e-ink preview of your custom typeface"></canvas>
+        <div class="preview-empty" id="font-preview-empty">
+          Drop a Regular <b>.ttf</b> or <b>.otf</b> file above to inspect exact 1-bit glyph rendering, kerning, and ink weight at 19, 22, and 26 px.
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <p class="stitle"><span class="no">4</span>Export .FNT pack</p>
+      <div class="studio-acts">
+        <button type="button" class="flashbtn" id="font-download" disabled>Download .FNT pack</button>
+        <button type="button" class="reset-link" id="font-reset-thresh">Reset thresholds (128 / 104)</button>
+        <span class="studio-status" id="font-status" role="status" aria-live="polite"></span>
+      </div>
+      <p class="req">
+        Generates a complete <code>X4FT</code> v1 pack (1,631 Unicode codepoints &times; 3 sizes &times; 4 styles + OpenType kerning).
+        Copy the downloaded <b>.FNT</b> file to <code>/XTEINK/FONTS/</code> on your SD card or upload it over Wireless, then choose it in Settings &rarr; Typeface.
+      </p>
+    </div>
+  </div>
+</section>
+
+<footer class="foot">
+  MIT · <a href="./">MarigoldOS</a> · <a href="https://github.com/Jon-Vii/marigold-os">GitHub</a> · <a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/CUSTOM_FONTS.md">Custom fonts guide</a>
+</footer>
+
+<script>
+(async function () {
+  const WASM_FILE = "x4_web_emulator.wasm";
+  const textDecoder = new TextDecoder("utf-8");
+  const textEncoder = new TextEncoder();
+
+  const fontNameInput = document.getElementById("font-name");
+  const fontNameBytes = document.getElementById("font-name-bytes");
+  const threshUpright = document.getElementById("thresh-upright");
+  const threshItalic = document.getElementById("thresh-italic");
+  const threshUprightVal = document.getElementById("thresh-upright-val");
+  const threshItalicVal = document.getElementById("thresh-italic-val");
+  const previewCanvas = document.getElementById("font-preview");
+  const previewCtx = previewCanvas.getContext("2d");
+  const previewEmpty = document.getElementById("font-preview-empty");
+  const fontDownloadBtn = document.getElementById("font-download");
+  const fontStatus = document.getElementById("font-status");
+  const previewOffscreen = document.createElement("canvas");
+  const previewOffCtx = previewOffscreen.getContext("2d");
+
+  const DEFAULT_SLOT_LABELS = [
+    "Click or drop .ttf / .otf",
+    "Falls back to Regular",
+    "Falls back to Regular",
+    "Falls back to Bold",
+  ];
+  const studioFaces = [null, null, null, null];
+  let wasm = null;
+  let previewMode = 0;
+  let previewDevice = "x4";
+  let previewRaf = 0;
+  let fontNameAutoFilled = false;
+
+  function readWasmString(ptrFn, lenFn) {
+    const len = lenFn();
+    if (!len) return "";
+    return textDecoder.decode(new Uint8Array(wasm.memory.buffer, ptrFn(), len));
+  }
+
+  function withWasmBytes(bytes, fn) {
+    const ptr = wasm.x4_alloc(bytes.length);
+    try {
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      return fn(ptr, bytes.length);
+    } finally {
+      wasm.x4_free(ptr, bytes.length);
+    }
+  }
+
+  function setFontStatus(msg, isError = false) {
+    fontStatus.textContent = msg;
+    fontStatus.classList.toggle("err", isError);
+  }
+
+  function updateNameCounter() {
+    const byteLen = textEncoder.encode(fontNameInput.value.trim()).length;
+    fontNameBytes.textContent = `${byteLen} / 63 B`;
+    fontDownloadBtn.disabled = !wasm || !studioFaces[0] || byteLen === 0 || byteLen > 63;
+  }
+
+  function scheduleFontPreview() {
+    if (previewRaf) return;
+    previewRaf = requestAnimationFrame(() => {
+      previewRaf = 0;
+      renderFontPreview();
+    });
+  }
+
+  function renderFontPreview() {
+    if (!wasm || !studioFaces[0]) {
+      previewEmpty.hidden = false;
+      return;
+    }
+    const pw = previewDevice === "x3" ? 792 : 800;
+    const ph = previewDevice === "x3" ? 528 : 480;
+    const nameBytes = textEncoder.encode(fontNameInput.value.trim() || "Custom Typeface");
+    const ok = withWasmBytes(nameBytes, (ptr, len) =>
+      wasm.x4_font_preview(
+        pw,
+        ph,
+        Number(threshUpright.value),
+        Number(threshItalic.value),
+        previewMode,
+        ptr,
+        len,
+      ),
+    );
+    if (!ok) {
+      const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+      setFontStatus(err || "Preview failed", true);
+      return;
+    }
+    previewEmpty.hidden = true;
+    const rgbaLen = wasm.x4_font_preview_len();
+    const pixels = new Uint8ClampedArray(wasm.memory.buffer, wasm.x4_font_preview_ptr(), rgbaLen);
+    previewOffscreen.width = pw;
+    previewOffscreen.height = ph;
+    previewOffCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels), pw, ph), 0, 0);
+
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = previewCanvas.clientWidth || pw;
+    const cw = Math.max(1, Math.round(cssW * dpr));
+    const ch = Math.max(1, Math.round((cw * ph) / pw));
+    if (previewCanvas.width !== cw || previewCanvas.height !== ch) {
+      previewCanvas.width = cw;
+      previewCanvas.height = ch;
+    }
+    previewCtx.imageSmoothingEnabled = true;
+    previewCtx.imageSmoothingQuality = "high";
+    previewCtx.drawImage(previewOffscreen, 0, 0, cw, ch);
+  }
+  addEventListener("resize", () => { if (studioFaces[0]) renderFontPreview(); });
+
+  function guessStyleFromName(filename) {
+    const lower = filename.toLowerCase();
+    const isBold = /bold|semibold|demi|black|heavy|medium/.test(lower);
+    const isItalic = /italic|oblique|slant/.test(lower);
+    if (isBold && isItalic) return 3;
+    if (isBold) return 2;
+    if (isItalic) return 1;
+    return 0;
+  }
+
+  async function assignFontFile(style, file) {
+    if (!wasm || !file) return;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const ok = withWasmBytes(bytes, (ptr, len) => wasm.x4_font_set_face(style, ptr, len));
+    const slot = document.querySelector(`.fslot[data-style="${style}"]`);
+    const label = document.querySelector(`[data-label="${style}"]`);
+    if (!ok) {
+      const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+      setFontStatus(`${file.name}: ${err || "Invalid font file"}`, true);
+      return;
+    }
+    studioFaces[style] = bytes;
+    slot.classList.add("filled");
+    const kb = Math.round(bytes.length / 1024);
+    label.textContent = `${file.name} (${kb} KB)`;
+    if (style === 0 && (!fontNameInput.value.trim() || fontNameAutoFilled)) {
+      const detected = readWasmString(wasm.x4_font_name_ptr, wasm.x4_font_name_len);
+      if (detected) {
+        fontNameInput.value = detected;
+        fontNameAutoFilled = true;
+      }
+    }
+    setFontStatus("");
+    updateNameCounter();
+    scheduleFontPreview();
+  }
+
+  function clearFontSlot(style) {
+    studioFaces[style] = null;
+    if (wasm) wasm.x4_font_set_face(style, 0, 0);
+    const slot = document.querySelector(`.fslot[data-style="${style}"]`);
+    const label = document.querySelector(`[data-label="${style}"]`);
+    slot.classList.remove("filled");
+    label.textContent = DEFAULT_SLOT_LABELS[style];
+    if (style === 0 && fontNameAutoFilled) {
+      fontNameInput.value = "";
+      fontNameAutoFilled = false;
+    }
+    updateNameCounter();
+    scheduleFontPreview();
+  }
+
+  document.querySelectorAll(".fslot").forEach((slot) => {
+    const style = Number(slot.dataset.style);
+    const input = slot.querySelector(`input[data-input="${style}"]`);
+    const clearBtn = slot.querySelector(`[data-clear="${style}"]`);
+
+    slot.addEventListener("click", (e) => {
+      if (e.target === clearBtn) return;
+      input.click();
+    });
+    slot.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        input.click();
+      }
+    });
+    clearBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearFontSlot(style);
+    });
+    input.addEventListener("change", () => {
+      if (input.files[0]) assignFontFile(style, input.files[0]);
+      input.value = "";
+    });
+    slot.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      slot.classList.add("drag");
+    });
+    slot.addEventListener("dragleave", () => slot.classList.remove("drag"));
+    slot.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      slot.classList.remove("drag");
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (files.length === 1) {
+        await assignFontFile(style, files[0]);
+      } else {
+        for (const f of files) {
+          await assignFontFile(guessStyleFromName(f.name), f);
+        }
+      }
+    });
+  });
+
+  fontNameInput.addEventListener("input", () => {
+    fontNameAutoFilled = false;
+    updateNameCounter();
+    scheduleFontPreview();
+  });
+  threshUpright.addEventListener("input", () => {
+    threshUprightVal.textContent = threshUpright.value;
+    scheduleFontPreview();
+  });
+  threshItalic.addEventListener("input", () => {
+    threshItalicVal.textContent = threshItalic.value;
+    scheduleFontPreview();
+  });
+  document.getElementById("font-reset-thresh").addEventListener("click", () => {
+    threshUpright.value = "128";
+    threshItalic.value = "104";
+    threshUprightVal.textContent = "128";
+    threshItalicVal.textContent = "104";
+    scheduleFontPreview();
+  });
+
+  document.querySelectorAll("[data-pmode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      previewMode = Number(btn.dataset.pmode);
+      document.querySelectorAll("[data-pmode]").forEach((b) => b.classList.toggle("on", b === btn));
+      scheduleFontPreview();
+    });
+  });
+  document.querySelectorAll("[data-pdev]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      previewDevice = btn.dataset.pdev;
+      document.querySelectorAll("[data-pdev]").forEach((b) => b.classList.toggle("on", b === btn));
+      scheduleFontPreview();
+    });
+  });
+
+  fontDownloadBtn.addEventListener("click", () => {
+    if (!wasm || !studioFaces[0]) return;
+    const displayName = fontNameInput.value.trim();
+    if (!displayName) {
+      setFontStatus("Enter a display name first.", true);
+      return;
+    }
+    setFontStatus("Building X4FT pack (1,631 codepoints × 12 faces)…");
+    fontDownloadBtn.disabled = true;
+    setTimeout(() => {
+      try {
+        const nameBytes = textEncoder.encode(displayName);
+        const t0 = performance.now();
+        const ok = withWasmBytes(nameBytes, (ptr, len) =>
+          wasm.x4_font_build(
+            ptr,
+            len,
+            Number(threshUpright.value),
+            Number(threshItalic.value),
+          ),
+        );
+        if (!ok) {
+          const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+          setFontStatus(err || "Failed to build .FNT pack.", true);
+          return;
+        }
+        const packLen = wasm.x4_font_pack_len();
+        const packCopy = new Uint8Array(
+          wasm.memory.buffer,
+          wasm.x4_font_pack_ptr(),
+          packLen,
+        ).slice();
+        const safeStem = displayName
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 24) || "CUSTOM";
+        const filename = `${safeStem}.FNT`;
+        const blob = new Blob([packCopy], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        const elapsed = Math.round(performance.now() - t0);
+        setFontStatus(`Built ${filename} (${Math.round(packLen / 1024)} KB) in ${elapsed} ms.`);
+      } finally {
+        updateNameCounter();
+      }
+    }, 20);
+  });
+
+  const resp = await fetch(WASM_FILE);
+  if (!resp.ok) throw new Error(`Could not load ${WASM_FILE} (HTTP ${resp.status})`);
+  const mod = await WebAssembly.compileStreaming(resp).catch(async () => {
+    const buf = await (await fetch(WASM_FILE)).arrayBuffer();
+    return WebAssembly.compile(buf);
+  });
+  const instance = await WebAssembly.instantiate(mod);
+  wasm = instance.exports;
+  updateNameCounter();
+})().catch((error) => {
+  console.error("font studio failed to start", error);
+  const st = document.getElementById("font-status");
+  if (st) {
+    st.textContent = "Could not load WebAssembly font compiler. Try reloading the page.";
+    st.classList.add("err");
+  }
+});
+</script>
+</body>
+</html>
