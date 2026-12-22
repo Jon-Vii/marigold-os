@@ -12,20 +12,22 @@ MarigoldOS is a lightweight, open-source firmware for the Xteink X4 and X3 e-rea
 If you'd like to explore the OS without flashing a device,
 [try the emulator](https://jon-vii.github.io/marigold-os/) in your browser. It
 runs the firmware's own app and rendering code, compiled to WebAssembly, on a
-simulated e-ink display with a few public-domain books.
+simulated X4 or X3 e-ink display—drop in your own EPUB files to preview them, or
+use the built-in Web Font Studio to convert `.TTF`/`.OTF` typefaces into `.FNT`
+packs without installing anything.
 
 ## Features
 
 ### Reading
-- EPUB 2 and 3, with each book's own table of contents (EPUB 3 nav, or the NCX as a fallback)
-- PNG and JPEG images, dithered for the panel, including small ones set inside a line of text
-- Literata and Merriweather, plus a slot for your own typeface from the SD card
-- Books are paginated once and cached, so they reopen in tens of milliseconds
+- EPUB 2 and 3 with publisher CSS styling, widow/orphan control, hanging punctuation, configurable margins, and each book's own table of contents (EPUB 3 nav, or NCX fallback) with paged Contents navigation
+- PNG and baseline/progressive JPEG images with tone-mapped Atkinson dithering, including small images set inline with text
+- Literata and Merriweather built in, plus multiple custom `.FNT` typefaces from `/XTEINK/FONTS/` with kerning and LRU glyph caching
+- Books are paginated once and cached on SD with FAT seek checkpoints, so they reopen and wake quickly
 
 ### Library and sync
-- The catalog streams from the card, so RAM doesn't limit how many books you can have
-- Upload, list and delete books from your browser over local Wi-Fi
-- With no saved network, the reader opens its own hotspot with a captive portal and shows a QR code to join it
+- Streamed catalog supporting large libraries, sorted with a top-4 recent/newly-added band above A–Z and paged scrolling to minimize e-ink ghosting
+- Wireless Shelf over local Wi-Fi at `http://marigold.local` (mDNS) or LAN IP with an on-screen QR code: upload/delete EPUBs, custom `.FNT` fonts, and `.BIN` firmware images from your browser
+- Direct hotspot transfer (`XTEINK-X4` / `XTEINK-X3`) with no router needed, plus a captive-portal onboarding flow with a join QR code when no Wi-Fi network is saved
 
 ## Development
 
