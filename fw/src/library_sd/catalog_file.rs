@@ -994,7 +994,16 @@ fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
 /// Update one catalog record's cached display title in place inside
 /// `XTEINK/CATALOG.BIN`. Verifies the header, record count, and book identity
 /// before writing, and skips the write entirely when the stored title already
-/// matches. Returns `true` when `CATALOG.BIN` now holds `title` for this book.
+/// matches.
+///
+/// Only recent-band records (`last_opened_seq > 0`, ordered by recency rather
+/// than title) are patched in place: overwriting a `seq == 0` record's title
+/// in the A-Z tail without relocating it would violate the sorted-tail
+/// invariant if a multi-pass open is cancelled before promotion. Completed
+/// opens persist the resolved title atomically inside
+/// [`promote_catalog_entry_from_root`].
+///
+/// Returns `true` when `CATALOG.BIN` now holds `title` for this book.
 pub(crate) fn update_catalog_title_from_root<
     D,
     T,
@@ -1039,6 +1048,9 @@ where
     let rh = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
     let rs = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
     if (rh, rs) != source_identity {
+        return false;
+    }
+    if record_open_seq(&record) == 0 {
         return false;
     }
     let mut encoded = [0u8; CATALOG_TITLE_BYTES];

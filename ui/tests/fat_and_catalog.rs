@@ -290,10 +290,24 @@ fn catalog_v6_caches_resolved_titles_and_eliminates_library_window_probing() {
         "The Left Hand of Darkness"
     );
 
-    // Simulate opening BOOK3 (at index 0) for the first time and learning its
-    // EPUB title: update_catalog_title_from_root patches CATALOG.BIN in place.
+    // Unopened A-Z records (seq == 0) must not be patched in place by
+    // update_catalog_title_from_root (otherwise a cancelled open breaks A-Z
+    // order). Once BOOK3 is promoted to the recent band (seq > 0), in-place
+    // title updates patch CATALOG.BIN cleanly and skip writes when unchanged.
     let book3_entry = store.catalog_entry(0).unwrap();
     let book3_id = (book3_entry.source_hash, book3_entry.byte_size);
+    disk.writes.set(0);
+    assert!(!catalog_file::update_catalog_title_from_root(
+        &root,
+        0,
+        book3_id,
+        "Dune Messiah"
+    ));
+    assert_eq!(disk.writes.get(), 0);
+    assert_eq!(
+        catalog_file::promote_catalog_entry_from_root(&root, 0, book3_id, None),
+        Some((false, None))
+    );
     assert!(catalog_file::update_catalog_title_from_root(
         &root,
         0,
@@ -795,5 +809,100 @@ fn catalog_v7_backfills_recency_on_v6_upgrade_capped_at_four_and_keeps_active_bo
     assert_eq!(
         boot_store.catalog_entry(0).unwrap().display_label.as_str(),
         "Open One"
+    );
+}
+
+#[test]
+fn cancelled_open_in_az_tail_never_breaks_sort_order_or_evictions() {
+    let disk = fat::Disk::new();
+    let mgr: VolumeManager<_, _, 8, 8, 1> = VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = mgr.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+    root.make_dir_in_dir("BOOKS").unwrap();
+    {
+        let books = root.open_dir("BOOKS").unwrap();
+        for (name, len) in [
+            ("ACCEL.EPU", 1200usize),
+            ("ALICE.EPU", 1300),
+            ("BLIND.EPU", 1400),
+            ("DEATH.EPU", 1500),
+            ("EUCLID.EPU", 1600),
+            ("FACING.EPU", 1700),
+            ("FRANK.EPU", 1800),
+            ("WALDEN.EPU", 1900),
+        ] {
+            write_dummy_epub(&books, name, len);
+        }
+    }
+    assert_eq!(catalog_file::write_catalog_streaming(&root).unwrap(), 8);
+
+    // Fill the top-4 recent band so FRANK sits at slot 3 (next to be evicted):
+    // open order FRANK -> ALICE -> BLIND -> ACCEL puts ACCEL at 0 and FRANK at 3.
+    let promote_by_name = |open_name: &str, title: &str| {
+        let mut s = ReaderStore::new();
+        catalog_file::read_catalog_window_from_root(&root, &mut s, 0).unwrap();
+        let idx = (0..8)
+            .find(|&i| s.catalog_entry(i).unwrap().open_name.as_str() == open_name)
+            .unwrap();
+        let entry = s.catalog_entry(idx).unwrap();
+        let id = (entry.source_hash, entry.byte_size);
+        catalog_file::promote_catalog_entry_from_root(&root, idx, id, Some(title)).unwrap()
+    };
+    promote_by_name("FRANK.EPU", "Frankenstein; or, the modern prometheus");
+    promote_by_name("ALICE.EPU", "Alice in Wonderland");
+    promote_by_name("BLIND.EPU", "Blindsight");
+    promote_by_name("ACCEL.EPU", "Accelerando");
+    assert_catalog_invariants(&root, 8, 4);
+
+    // Find EUCLID in the A-Z tail (between DEATH and FACING).
+    let mut store = ReaderStore::new();
+    catalog_file::read_catalog_window_from_root(&root, &mut store, 0).unwrap();
+    let euclid_idx = (4..8)
+        .find(|&i| store.catalog_entry(i).unwrap().open_name.as_str() == "EUCLID.EPU")
+        .unwrap();
+    let euclid_entry = store.catalog_entry(euclid_idx).unwrap();
+    let euclid_id = (euclid_entry.source_hash, euclid_entry.byte_size);
+
+    // Simulate a cancelled multi-pass open where OPF title is resolved before
+    // promotion: update_catalog_title_from_root must refuse to mutate the
+    // seq == 0 A-Z tail record in place.
+    disk.writes.set(0);
+    assert!(!catalog_file::update_catalog_title_from_root(
+        &root,
+        euclid_idx,
+        euclid_id,
+        "The First Six Books of the Elements"
+    ));
+    assert_eq!(disk.writes.get(), 0);
+    assert_catalog_invariants(&root, 8, 4);
+
+    // Now promote WALDEN to completion, evicting Frankenstein into the A-Z tail.
+    // Frankenstein must land strictly AFTER FACING (not before it).
+    promote_by_name("WALDEN.EPU", "Walden");
+    assert_catalog_invariants(&root, 8, 4);
+    let mut after_evict = ReaderStore::new();
+    catalog_file::read_catalog_window_from_root(&root, &mut after_evict, 0).unwrap();
+    let tail_labels: Vec<&str> = (4..8)
+        .map(|i| after_evict.catalog_entry(i).unwrap().display_label.as_str())
+        .collect();
+    assert_eq!(
+        tail_labels,
+        vec![
+            "DEATH",
+            "EUCLID",
+            "FACING",
+            "Frankenstein; or, the modern prometheus",
+        ]
+    );
+
+    // Completing the open of EUCLID promotes it to slot 0 and writes its OPF
+    // title atomically, and subsequent eviction places it cleanly at 'T'.
+    promote_by_name("EUCLID.EPU", "The First Six Books of the Elements");
+    assert_catalog_invariants(&root, 8, 4);
+    let mut after_open = ReaderStore::new();
+    catalog_file::read_catalog_window_from_root(&root, &mut after_open, 0).unwrap();
+    assert_eq!(
+        after_open.catalog_entry(0).unwrap().display_label.as_str(),
+        "The First Six Books of the Elements"
     );
 }
