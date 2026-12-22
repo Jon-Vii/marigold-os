@@ -16,9 +16,12 @@ default = []
 device-x3 = ["display/device-x3"]
 
 [dependencies]
+ab_glyph_rasterizer = "0.1"
 app-core = { path = "../../app-core" }
 display = { path = "../../display" }
+heapless = "0.9"
 proto = { path = "../../proto" }
+ttf-parser = "0.25"
 ui = { path = "../../ui" }
 
 [profile.release]

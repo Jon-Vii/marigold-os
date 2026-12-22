@@ -48,9 +48,14 @@ jobs:
           rustup toolchain install
           rustup target add wasm32-unknown-unknown
           rustc --version
-      - name: Build wasm emulator
+      - name: Build wasm emulators (X4 and X3)
         working-directory: tools/web-emulator
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: |
+          mkdir -p target/web-wasm
+          cargo build --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/x4_web_emulator.wasm target/web-wasm/x4_web_emulator.wasm
+          cargo build --target wasm32-unknown-unknown --release --features device-x3
+          cp target/wasm32-unknown-unknown/release/x4_web_emulator.wasm target/web-wasm/x3_web_emulator.wasm
       - name: Check emulator golden frames
         run: cargo run --manifest-path tools/emulator/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-features -- --scenario fixtures/scenarios --check fixtures/golden
       - name: Check X3 emulator golden frames
@@ -62,7 +67,8 @@ jobs:
         run: |
           mkdir -p _site
           cp -R web/. _site/
-          cp tools/web-emulator/target/wasm32-unknown-unknown/release/x4_web_emulator.wasm _site/
+          cp tools/web-emulator/target/web-wasm/x4_web_emulator.wasm _site/x4_web_emulator.wasm
+          cp tools/web-emulator/target/web-wasm/x3_web_emulator.wasm _site/x3_web_emulator.wasm
           if [ "$RELEASE_TAG" = latest ]; then
             RELEASE_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi

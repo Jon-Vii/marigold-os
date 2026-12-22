@@ -11,6 +11,21 @@ Settings looks the same as before.
 
 ## Install custom fonts
 
+### Option A: Browser Font Studio (zero install)
+
+1. Open the MarigoldOS website and scroll to **Custom Font Studio**.
+2. Drop your `.ttf` or `.otf` files (Regular is required; Italic, Bold, and
+   Bold Italic are optional). Everything runs locally in WebAssembly; your
+   font files never leave your browser.
+3. Enter a display name and adjust the upright (`128`) and italic (`104`)
+   ink thresholds while inspecting the live 1-bit e-ink preview at 19, 22,
+   and 26 px on either X4 or X3 panel geometry.
+4. Click **Download .FNT pack**, then copy the `.FNT` file to `/XTEINK/FONTS/`
+   on your SD card (or upload it over Wireless) and select it in
+   **Settings → Typeface**.
+
+### Option B: Local CLI converter
+
 1. Pick the font files you want to use. You need a regular TTF/OTF face;
    italic, bold, and bold italic faces are optional.
 2. Build a `.FNT` pack from a checkout of this repo:
@@ -68,8 +83,6 @@ and kerning affect line breaks and page counts, so this is expected.
 - Raw `.ttf` and `.otf` files on the SD card are ignored.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Only install fonts you have the right to use.
-- The website doesn't build or upload custom fonts yet. For now, use the local
-  converter.
 
 ## Developer compile-in path
 

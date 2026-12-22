@@ -59,12 +59,12 @@ pub const SHELF: [BookSource; 8] = [
     },
 ];
 
-struct Block {
-    record: BlockRecord,
-    text: String,
-    style: FontStyle,
-    page_break_before: bool,
-    paragraph_end: bool,
+pub(crate) struct Block {
+    pub record: BlockRecord,
+    pub text: String,
+    pub style: FontStyle,
+    pub page_break_before: bool,
+    pub paragraph_end: bool,
 }
 
 pub struct Chapter {
@@ -143,6 +143,24 @@ impl BookStore {
         parse(source.text, &mut store, &mut chapter_blocks);
         store.finish_line_counts();
         store.paginate(&chapter_blocks);
+        store
+    }
+
+    pub(crate) fn from_prewrapped_blocks(
+        blocks: Vec<Block>,
+        chapters: Vec<Chapter>,
+        chapter_blocks: &[usize],
+        settings: TypeSettings,
+        portrait: bool,
+    ) -> Self {
+        let mut store = Self {
+            blocks,
+            settings,
+            portrait,
+            pages: Vec::new(),
+            chapters,
+        };
+        store.paginate(chapter_blocks);
         store
     }
 

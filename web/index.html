@@ -5,18 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MarigoldOS · lightweight firmware for the Xteink X3 and X4</title>
 <link rel="icon" href="marigold.svg">
-<meta name="description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Preview EPUBs and build custom .FNT typefaces in your browser, then flash over USB or SD card.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://jon-vii.github.io/marigold-os/">
 <meta property="og:title" content="MarigoldOS · lightweight firmware for the Xteink X3 and X4">
-<meta property="og:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta property="og:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Preview EPUBs and build custom .FNT typefaces in your browser, then flash over USB or SD card.">
 <meta property="og:image" content="https://jon-vii.github.io/marigold-os/home.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="760">
 <meta property="og:image:alt" content="The MarigoldOS site showing the browser emulator home menu with Alice's Adventures in Wonderland selected">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="MarigoldOS · lightweight firmware for the Xteink X3 and X4">
-<meta name="twitter:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="twitter:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Preview EPUBs and build custom .FNT typefaces in your browser, then flash over USB or SD card.">
 <meta name="twitter:image" content="https://jon-vii.github.io/marigold-os/home.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -41,21 +41,39 @@
     --led: #c98a2b;
     --body: "Literata", Georgia, serif;
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+    --card: #f4f0e7;
+    --well: #ece6d7;
+    --line: #a29a86;
+    /* accent retuned to the vivid-orange (o1) marigold: core #cf5f0c, petal #f5871c */
+    --prose: #433d31;
+    --mari: #cf5f0c;
+    --mari-btn1: #f5871c;
+    --mari-btn2: #de5f10;
+    --mari-edge: #a54c08;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --desk: #221d15;
       --desk-deep: #14100a;
       --label: #8a8375;
+      --prose: #cdc5b3;
+      --mari: #f0851c;
+      --mari-btn1: #f5871c;
+      --mari-btn2: #de5f10;
+      --mari-edge: #a54c08;
+      --card: #241f17;
+      --well: #191510;
+      --line: #463f31;
     }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html { background: var(--desk); }
+  html { background: var(--desk); scroll-behavior: smooth; }
   body {
     font-family: var(--body);
     color: var(--ink);
     background:
-      radial-gradient(120% 90% at 50% 0%, var(--desk) 55%, var(--desk-deep) 100%);
+      radial-gradient(100% 60% at 50% -8%, rgba(201,138,43,.13), transparent 55%),
+      radial-gradient(125% 95% at 50% 0%, var(--desk) 52%, var(--desk-deep) 100%);
     min-height: 100vh;
     display: flex;
     flex-direction: column;
@@ -68,62 +86,165 @@
 
   header {
     width: 100%;
-    max-width: 880px;
+    max-width: 920px;
     display: flex;
     justify-content: space-between;
-    align-items: baseline;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
     margin-bottom: clamp(16px, 3vw, 32px);
   }
-  .eyebrow {
-    font-family: var(--mono);
-    font-size: 11px;
-    letter-spacing: 0.18em;
-    color: var(--label);
-    text-transform: uppercase;
+  header .name {
+    font-family: var(--body);
+    font-size: 17px;
+    color: inherit;
+    letter-spacing: .01em;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+  }
+  header .name .mk { width: 34px; height: 34px; }
+  .topnav {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
   }
   header a {
-    font-family: var(--mono);
-    font-size: 11px;
-    letter-spacing: 0.06em;
+    font-family: var(--body);
+    font-size: 14px;
+    letter-spacing: 0;
+    text-transform: none;
     color: var(--label);
     text-decoration: none;
-    border-bottom: 1px solid color-mix(in srgb, var(--label) 40%, transparent);
     padding-bottom: 1px;
   }
-  header a:hover, header a:focus-visible { color: inherit; border-color: currentColor; }
+  header a:hover, header a:focus-visible { color: var(--mari); }
+
+  .intro {
+    width: min(640px, 100%);
+    text-align: center;
+    margin: clamp(14px, 3.5vw, 34px) 0 clamp(12px, 2vw, 20px);
+  }
+  .intro h1 {
+    font-weight: 400;
+    font-size: clamp(30px, 5vw, 46px);
+    letter-spacing: -.01em;
+    line-height: 1.04;
+  }
+  .intro .lead {
+    margin-top: 12px;
+    color: var(--label);
+    font-size: clamp(16px, 2.1vw, 18px);
+  }
+
+  /* ------------------------------------------------ emulator toolbar */
+  .emu-bar {
+    width: min(920px, 100%);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--well);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 55%, transparent);
+    gap: 2px;
+  }
+  .seg button {
+    font-family: var(--body);
+    font-size: 13px;
+    color: var(--label);
+    background: transparent;
+    border: 0;
+    border-radius: 9px;
+    padding: 6px 13px;
+    cursor: pointer;
+    transition: .14s;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .seg button span {
+    font-family: var(--mono);
+    font-size: 11px;
+    opacity: .75;
+  }
+  .seg button:hover { color: inherit; }
+  .seg button.on {
+    background: var(--card);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(40,32,18,.14), 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent);
+  }
+  @media (prefers-color-scheme: dark) {
+    .seg button.on { color: var(--paper); }
+  }
+  .emu-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .epub-btn {
+    font-family: var(--body);
+    font-size: 13.5px;
+    color: var(--ink);
+    background: var(--card);
+    border: 0;
+    border-radius: 11px;
+    padding: 7px 14px;
+    cursor: pointer;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--line) 75%, transparent), 0 2px 6px -2px rgba(40,32,18,.14);
+    transition: .14s;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .epub-btn:hover {
+    color: var(--mari);
+    background: color-mix(in srgb, var(--mari) 8%, var(--card));
+  }
+  @media (prefers-color-scheme: dark) {
+    .epub-btn { color: var(--paper); }
+  }
+  .drop-hint {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--label);
+  }
 
   /* ------------------------------------------------ the device */
-  /* White shell: four blank keys on the short side, each sitting level
-     with the legend row the firmware draws for it; Power alone at the far
-     right of the top long edge. Keys carry no printed labels, as on the
-     hardware; the screen's rail names them in context. */
-  /* A 5.9 mm slab in Mist Gray: thin, even bezel, credit-card corners,
-     and the page rocker + power as slivers on the bottom edge itself,
-     protruding from the silhouette the way they do on the hardware. */
   .device {
     position: relative;
     width: min(920px, 100%);
     background:
       linear-gradient(173deg, var(--bezel-edge) 0%, var(--bezel) 34%, var(--bezel) 82%, #cbc9c3 100%);
-    border: 1px solid var(--bezel-line);
+    border: 0;
     border-radius: 22px;
     padding: clamp(15px, 2.4vw, 24px) clamp(12px, 2vw, 20px) clamp(15px, 2.4vw, 24px) clamp(7px, 1.1vw, 12px);
     box-shadow:
-      0 1px 0 rgba(255,255,255,.75) inset,
+      0 0 0 1px #a3a099,
+      0 1px 0 rgba(255,255,255,.8) inset,
       0 -1px 0 rgba(70,66,58,.14) inset,
-      0 2px 6px rgba(50,46,38,.28),
-      0 26px 60px -16px rgba(40,36,28,.55);
+      0 2px 6px rgba(50,46,38,.2),
+      0 18px 34px -20px rgba(40,32,18,.42),
+      0 44px 84px -30px rgba(40,30,14,.5);
     margin-bottom: 14px;
     transform-origin: center;
     transition:
       transform 420ms cubic-bezier(.2,.8,.2,1),
-      margin 420ms cubic-bezier(.2,.8,.2,1);
+      margin 420ms cubic-bezier(.2,.8,.2,1),
+      width 260ms ease;
   }
+  /* X3 has a 3:2 panel (792x528 vs 800x480), slightly more compact horizontally. */
+  .device.is-x3 { width: min(860px, 100%); }
   .device.buttons-up { transform: rotate(180deg); }
-  /* The portrait hold: a quarter turn counter-clockwise at full size:
-     the panel keeps its landscape resolution. Transforms leave layout
-     alone, so syncDeviceOrientation adds compensating margins that push
-     the sections below out of the taller visual box. */
   .device.portrait { transform: rotate(-90deg); }
   @media (prefers-reduced-motion: reduce) {
     .device { transition: none; }
@@ -162,9 +283,6 @@
     width: clamp(13px, 2vw, 18px);
     flex: none;
   }
-  /* Two long two-in-one bars, each seated in a recessed notch that
-     wraps around it, as on the hardware chin. Halves still land near
-     the legend rows the firmware draws for them. */
   .slot {
     position: absolute;
     left: 0;
@@ -209,9 +327,7 @@
   .rocker button:active, .edgetab button:active { background: rgba(60,56,48,.14); }
   .rocker button:focus-visible, .edgetab button:focus-visible { outline: 2px solid var(--led); outline-offset: -3px; }
   .edgetab.pagerocker button + button { border-left: 1px solid color-mix(in srgb, var(--key-line) 55%, transparent); }
-  /* Aluminosilicate glass over the module: a slightly darker glass
-     margin around the active area, a dark hairline at the panel edge,
-     and the paper recessed a touch below the lip. */
+
   .screen {
     position: relative;
     border-radius: 3px;
@@ -220,10 +336,10 @@
     min-width: 0;
     margin: clamp(7px, 1.1vw, 11px);
     box-shadow:
-      0 0 0 1px #6e6b64,
-      0 0 0 clamp(6px, 1vw, 10px) #cbc9c3,
-      0 0 0 calc(clamp(6px, 1vw, 10px) + 1px) #a7a49d,
-      0 2px 9px rgba(40,36,28,.45) inset;
+      0 0 0 1.5px #aaa79e,
+      0 0 0 clamp(6px, 1vw, 10px) #cdcbc5,
+      0 0 10px rgba(40,32,18,.28) inset,
+      0 3px 7px rgba(40,32,18,.15);
     background: var(--paper);
   }
   .screen::after {
@@ -232,6 +348,31 @@
     inset: 0;
     pointer-events: none;
     background: linear-gradient(112deg, rgba(255,255,255,.10) 0%, rgba(255,255,255,0) 22%);
+  }
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: grid;
+    place-items: center;
+    background: rgba(238, 236, 226, .92);
+    border: 2px dashed var(--mari);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 18px;
+    text-align: center;
+    padding: 20px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity .15s;
+  }
+  .device.drag-over .drop-overlay { opacity: 1; }
+  .drop-overlay small {
+    display: block;
+    margin-top: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
   }
   canvas {
     display: block;
@@ -267,9 +408,21 @@
     box-shadow: 0 0 6px 1px color-mix(in srgb, var(--led) 70%, transparent);
   }
 
+  .emu-note {
+    margin-top: 14px;
+    font-size: 13px;
+    color: var(--prose);
+    text-align: center;
+    min-height: 20px;
+  }
+  .emu-note.err { color: #b43c1a; }
+  @media (prefers-color-scheme: dark) {
+    .emu-note.err { color: #f08a62; }
+  }
+
   /* ------------------------------------------------ page matter */
   .hints {
-    margin-top: 22px;
+    margin-top: 10px;
     font-family: var(--mono);
     font-size: 11.5px;
     color: var(--label);
@@ -288,112 +441,329 @@
   }
   main {
     max-width: 620px;
-    margin-top: clamp(32px, 6vw, 56px);
+    margin-top: clamp(24px, 4.5vw, 42px);
     font-size: 16.5px;
     line-height: 1.65;
+    text-align: center;
+    color: var(--prose);
   }
-  main p + p { text-indent: 1.6em; }
-  main a { color: inherit; }
+  main a { color: var(--mari); text-decoration: none; }
+  main a:hover { text-decoration: underline; }
   @media (max-width: 560px) {
     .hints .kbonly { display: none; }
+    .drop-hint { display: none; }
   }
-  :root{ --card:#f4f0e7; --well:#ece6d7; --line:#a29a86; }
 
-  /* ---------------------------------------------- warm landing (minimal) */
-  /* accent retuned to the vivid-orange (o1) marigold: core #cf5f0c, petal #f5871c */
-  :root{ --prose:#433d31; --mari:#cf5f0c; --mari-btn1:#f5871c; --mari-btn2:#de5f10; --mari-edge:#a54c08; }
-  @media (prefers-color-scheme: dark){ :root{ --prose:#cdc5b3; --mari:#f0851c; --mari-btn1:#f5871c; --mari-btn2:#de5f10; --mari-edge:#a54c08; --card:#241f17; --well:#191510; --line:#463f31; } }
-  body{ background:
-    radial-gradient(100% 60% at 50% -8%, rgba(201,138,43,.13), transparent 55%),
-    radial-gradient(125% 95% at 50% 0%, var(--desk) 52%, var(--desk-deep) 100%); }
-  header{ max-width:920px; align-items:center; }   /* line up with the device below; center logo + link */
-  header a{ font-family:var(--body); font-size:14px; letter-spacing:0; text-transform:none; border-bottom:0; color:var(--label); }
-  header a:hover{ color:var(--mari); }
-  header .name{ font-family:var(--body); font-size:17px; color:inherit; letter-spacing:.01em; display:inline-flex; align-items:center; gap:9px; }
-  header .name .mk{ width:34px; height:34px; }
-  /* no hairline strokes in the page chrome - but the device + its key hints keep theirs */
-  .intro{ width:min(620px,100%); text-align:center; margin:clamp(18px,4vw,40px) 0 clamp(4px,2vw,14px); }
-  .intro h1{ font-weight:400; font-size:clamp(30px,5vw,46px); letter-spacing:-.01em; line-height:1.04; }
-  .intro .lead{ margin-top:12px; color:var(--label); font-size:clamp(16px,2.1vw,18px); }
+  /* ------------------------------------------------ shared cards & buttons */
+  .section-shell {
+    width: min(780px, 100%);
+    margin: clamp(52px, 8vw, 88px) auto 0;
+    text-align: center;
+  }
+  .section-shell h2,
+  .install h2 {
+    font-weight: 400;
+    font-size: clamp(25px, 3.8vw, 34px);
+    letter-spacing: -.01em;
+  }
+  .section-shell .sub,
+  .install .sub {
+    margin: 10px auto 26px;
+    color: var(--prose);
+    font-size: 16px;
+    max-width: 48ch;
+    line-height: 1.55;
+  }
+  .install { width: min(640px, 100%); margin: clamp(52px, 9vw, 96px) auto 0; text-align: center; }
 
-  /* shared install shell + primary button (designs add their own layout) */
-  .install{ width:min(640px,100%); margin:clamp(52px,9vw,96px) auto 0; text-align:center; }
-  .install h2{ font-weight:400; font-size:clamp(25px,3.8vw,34px); letter-spacing:-.01em; }
-  .flashbtn{ display:inline-flex; align-items:center; gap:9px; font-family:var(--body); font-size:16px; color:#33220a; text-decoration:none;
-    background:linear-gradient(180deg,var(--mari-btn1),var(--mari-btn2)); border:0; border-radius:11px; padding:13px 28px;
-    box-shadow:0 2px 0 var(--mari-edge), 0 12px 24px -14px rgba(180,86,16,.85); transition:.14s; }
-  .flashbtn:hover{ transform:translateY(-1px); box-shadow:0 3px 0 var(--mari-edge), 0 16px 28px -14px rgba(180,86,16,.85); }
-  .flashbtn .ver{ font-size:12.5px; opacity:.72; }
-  .foot{ width:min(620px,100%); margin:20px auto 0; padding-top:0; font-family:var(--mono);
-    font-size:11.5px; color:var(--label); text-align:center; line-height:2; }
-  .foot a{ color:var(--label); text-decoration:none; }
-  .foot a:hover{ color:var(--mari); }
-
-  /* device edges: soft mid-gray, a touch thicker - a matte edge, not a black hairline */
-  .device{
-    border:0;
+  .flashbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-family: var(--body);
+    font-size: 16px;
+    color: #33220a;
+    text-decoration: none;
+    background: linear-gradient(180deg, var(--mari-btn1), var(--mari-btn2));
+    border: 0;
+    border-radius: 11px;
+    padding: 13px 28px;
+    cursor: pointer;
+    box-shadow: 0 2px 0 var(--mari-edge), 0 12px 24px -14px rgba(180,86,16,.85);
+    transition: .14s;
+  }
+  .flashbtn:hover { transform: translateY(-1px); box-shadow: 0 3px 0 var(--mari-edge), 0 16px 28px -14px rgba(180,86,16,.85); }
+  .flashbtn:disabled,
+  .flashbtn.off {
+    background: var(--well);
+    color: var(--label);
+    box-shadow: none;
+    cursor: not-allowed;
+    pointer-events: none;
+    transform: none;
+  }
+  .flow {
+    text-align: left;
+    background: var(--card);
+    border-radius: 20px;
+    padding: clamp(22px, 3.4vw, 30px);
     box-shadow:
-      0 0 0 1px #a3a099,                   /* the old outer edge, device against the ground */
-      0 1px 0 rgba(255,255,255,.8) inset,
-      0 -1px 0 rgba(70,66,58,.14) inset,
-      0 2px 6px rgba(50,46,38,.2),
-      0 18px 34px -20px rgba(40,32,18,.42),
-      0 44px 84px -30px rgba(40,30,14,.5);
+      0 0 0 1px var(--line),
+      0 1px 0 rgba(255,255,255,.5) inset,
+      0 -1px 0 color-mix(in srgb, var(--line) 55%, transparent) inset,
+      0 22px 50px -30px rgba(70,50,20,.5),
+      0 3px 8px -4px rgba(70,50,20,.13);
   }
-  /* recessed pane: soft-gray inner edge + matte glass margin */
-  .screen{ box-shadow:
-      0 0 0 1.5px #aaa79e,
-      0 0 0 clamp(6px,1vw,10px) #cdcbc5,
-      0 0 10px rgba(40,32,18,.28) inset,
-      0 3px 7px rgba(40,32,18,.15); }
+  .stage + .stage { margin-top: 26px; }
+  .stitle { font-size: 13px; color: var(--label); margin-bottom: 12px; }
+  .stitle .no { color: var(--mari); font-weight: 600; margin-right: 8px; }
 
-  .install .sub{ margin:10px auto 28px; color:var(--prose); font-size:16px; max-width:42ch; }
-  .flow{ text-align:left; background:var(--card); border-radius:20px; padding:clamp(22px,3.4vw,30px);
-    box-shadow:0 0 0 1px var(--line),
+  /* ------------------------------------------------ Custom Font Studio */
+  .font-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .fslot {
+    position: relative;
+    background: var(--well);
+    border-radius: 13px;
+    padding: 13px 15px;
+    border: 1.5px dashed color-mix(in srgb, var(--line) 65%, transparent);
+    cursor: pointer;
+    transition: .14s;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .fslot:hover, .fslot.drag {
+    border-color: var(--mari);
+    background: color-mix(in srgb, var(--mari) 8%, var(--well));
+  }
+  .fslot.filled {
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--mari) 55%, transparent);
+    background: color-mix(in srgb, var(--mari) 10%, var(--card));
+  }
+  .fslot-meta { min-width: 0; }
+  .fslot-meta b {
+    display: block;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .fslot-meta .req-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--mari);
+    margin-left: 6px;
+    font-weight: 400;
+  }
+  .fslot-meta .opt-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--label);
+    margin-left: 6px;
+    font-weight: 400;
+  }
+  .fslot-meta span {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fslot-clear {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 0;
+    background: color-mix(in srgb, var(--label) 16%, transparent);
+    color: inherit;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    display: none;
+    place-items: center;
+  }
+  .fslot.filled .fslot-clear { display: grid; }
+  .fslot-clear:hover { background: color-mix(in srgb, var(--mari) 25%, transparent); color: var(--mari); }
+
+  .tune-grid {
+    display: grid;
+    grid-template-columns: 1.2fr 1fr 1fr;
+    gap: 14px;
+    align-items: end;
+  }
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 12.5px;
+    color: var(--label);
+    margin-bottom: 6px;
+  }
+  .field label code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink);
+  }
+  @media (prefers-color-scheme: dark) {
+    .field label code { color: var(--paper); }
+  }
+  .field input[type="text"] {
+    width: 100%;
+    font-family: var(--body);
+    font-size: 14.5px;
+    color: inherit;
+    background: var(--well);
+    border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    border-radius: 10px;
+    padding: 9px 12px;
+    outline: none;
+  }
+  .field input[type="text"]:focus { border-color: var(--mari); }
+  .field input[type="range"] {
+    width: 100%;
+    accent-color: var(--mari);
+    cursor: pointer;
+    margin: 8px 0 4px;
+  }
+  .range-scale {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--label);
+  }
+
+  .preview-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .preview-frame {
+    position: relative;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--paper);
+    box-shadow:
+      0 0 0 1.5px #aaa79e,
+      0 0 0 6px #cdcbc5,
+      0 0 10px rgba(40,32,18,.22) inset;
+    margin: 6px;
+  }
+  .preview-empty {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    text-align: center;
+    color: #57534a;
+    font-size: 15px;
+    line-height: 1.55;
+    background: var(--paper);
+  }
+  .preview-empty[hidden] { display: none; }
+  .studio-acts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .studio-status {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--label);
+  }
+  .studio-status.err { color: #b43c1a; }
+  @media (prefers-color-scheme: dark) {
+    .studio-status.err { color: #f08a62; }
+  }
+  .reset-link {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    background: none;
+    border: 0;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .reset-link:hover { color: var(--mari); }
+
+  @media (max-width: 680px) {
+    .font-grid { grid-template-columns: 1fr; }
+    .tune-grid { grid-template-columns: 1fr; }
+  }
+
+  /* ------------------------------------------------ flasher */
+  .devs { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; }
+  .dev {
+    font: inherit;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+    transition: .14s;
+    background: var(--well);
+    border: 0;
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .dev b { display: block; font-weight: 600; font-size: 15px; margin-bottom: 2px; }
+  .dev span { font-size: 12.5px; color: var(--label); }
+  .dev:hover { background: color-mix(in srgb, var(--mari) 9%, var(--well)); }
+  .dev.on {
+    background: color-mix(in srgb, var(--mari) 15%, var(--card));
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--mari) 60%, transparent);
+  }
+  .asset { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; padding: 15px 16px; background: var(--well); border-radius: 12px; margin-bottom: 16px; }
+  .asset .k { display: block; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--label); margin-bottom: 4px; }
+  .asset b { font-weight: 600; font-size: 13.5px; font-family: var(--mono); }
+  .status { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--prose); margin-bottom: 18px; line-height: 1.45; }
+  .status .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--mari); box-shadow: 0 0 0 3px color-mix(in srgb, var(--mari) 22%, transparent); }
+  .status.no .dot { background: #b4632a; box-shadow: 0 0 0 3px color-mix(in srgb, #b4632a 22%, transparent); }
+  .acts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .ghost { font-family: var(--body); font-size: 15px; color: var(--ink); text-decoration: none; background: var(--well); border-radius: 12px; padding: 12px 22px; transition: .14s; }
+  .ghost:hover { color: var(--mari); background: color-mix(in srgb, var(--mari) 12%, var(--card)); }
+  .ghost.lead { color: #33220a; background: color-mix(in srgb, var(--mari) 22%, var(--card)); }
+  .release-link { margin-left: 4px; font-size: 13px; color: var(--label); text-decoration: none; }
+  .release-link:hover { color: var(--mari); }
+  .req { font-size: 12.5px; color: var(--label); margin-top: 14px; line-height: 1.55; }
+  .devnote { font-size: 12.5px; color: var(--label); margin-top: 6px; line-height: 1.55; }
+  .devnote a { color: var(--mari); text-decoration: none; }
+  .devnote a:hover { text-decoration: underline; }
+  .sdcard {
+    text-align: left;
+    background: var(--card);
+    border-radius: 20px;
+    padding: clamp(22px, 3.4vw, 30px);
+    margin-top: 14px;
+    box-shadow:
+      0 0 0 1px var(--line),
       0 1px 0 rgba(255,255,255,.5) inset,
-      0 -1px 0 color-mix(in srgb,var(--line) 55%, transparent) inset,
-      0 22px 50px -30px rgba(70,50,20,.5), 0 3px 8px -4px rgba(70,50,20,.13); }
-  .stage + .stage{ margin-top:26px; }
-  .stitle{ font-size:13px; color:var(--label); margin-bottom:12px; }
-  .stitle .no{ color:var(--mari); font-weight:600; margin-right:8px; }
-  .devs{ display:grid; grid-template-columns:1fr 1fr; gap:11px; }
-  .dev{ font:inherit; text-align:left; color:inherit; cursor:pointer; transition:.14s;
-    background:var(--well); border:0; border-radius:14px; padding:14px 16px; }
-  .dev b{ display:block; font-weight:600; font-size:15px; margin-bottom:2px; }
-  .dev span{ font-size:12.5px; color:var(--label); }
-  .dev:hover{ background:color-mix(in srgb,var(--mari) 9%,var(--well)); }
-  .dev.on{ background:color-mix(in srgb,var(--mari) 15%,var(--card));
-    box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--mari) 60%,transparent); }
-  .asset{ display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:15px 16px; background:var(--well); border-radius:12px; margin-bottom:16px; }
-  .asset .k{ display:block; font-size:10.5px; letter-spacing:.06em; text-transform:uppercase; color:var(--label); margin-bottom:4px; }
-  .asset b{ font-weight:600; font-size:13.5px; font-family:var(--mono); }
-  .status{ display:flex; align-items:center; gap:9px; font-size:13px; color:var(--prose); margin-bottom:18px; line-height:1.45; }
-  .status .dot{ flex:none; width:8px; height:8px; border-radius:50%; background:var(--mari); box-shadow:0 0 0 3px color-mix(in srgb,var(--mari) 22%,transparent); }
-  .status.no .dot{ background:#b4632a; box-shadow:0 0 0 3px color-mix(in srgb,#b4632a 22%,transparent); }
-  .acts{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  .ghost{ font-family:var(--body); font-size:15px; color:var(--ink); text-decoration:none; background:var(--well); border-radius:12px; padding:12px 22px; transition:.14s; }
-  .ghost:hover{ color:var(--mari); background:color-mix(in srgb,var(--mari) 12%,var(--card)); }
-  .ghost.lead{ color:#33220a; background:color-mix(in srgb,var(--mari) 22%,var(--card)); }
-  .release-link{ margin-left:4px; font-size:13px; color:var(--label); text-decoration:none; }
-  .release-link:hover{ color:var(--mari); }
-  .flashbtn.off{ background:var(--well); color:var(--label); box-shadow:none; cursor:not-allowed; pointer-events:none; }
-  .req{ font-size:12.5px; color:var(--label); margin-top:14px; line-height:1.55; }
-  .devnote{ font-size:12.5px; color:var(--label); margin-top:6px; line-height:1.55; }
-  .devnote a{ color:var(--mari); text-decoration:none; }
-  .devnote a:hover{ text-decoration:underline; }
-  .sdcard{ text-align:left; background:var(--card); border-radius:20px; padding:clamp(22px,3.4vw,30px); margin-top:14px;
-    box-shadow:0 0 0 1px var(--line),
-      0 1px 0 rgba(255,255,255,.5) inset,
-      0 -1px 0 color-mix(in srgb,var(--line) 55%, transparent) inset,
-      0 22px 50px -30px rgba(70,50,20,.5), 0 3px 8px -4px rgba(70,50,20,.13); }
-  .sdcard .txt{ font-size:14px; color:var(--prose); line-height:1.6; margin-bottom:15px; max-width:58ch; }
-  .sdsteps{ display:grid; gap:9px; margin:0 0 17px; padding:0; }
-  .sdsteps li{ list-style:none; display:flex; gap:11px; align-items:center; font-size:14px; color:var(--prose); }
-  .sdsteps .n{ flex:none; width:22px; height:22px; border-radius:50%; background:var(--well); color:var(--mari); font-size:12px; font-weight:600; display:grid; place-items:center; }
-  .dl2{ display:inline-block; font-size:14.5px; color:var(--ink); background:var(--well); border-radius:12px; padding:11px 20px; text-decoration:none; transition:.14s; }
-  .dl2:hover{ color:var(--mari); background:color-mix(in srgb,var(--mari) 12%,var(--card)); }
-  /* .ghost.lead is listed so the override beats the light-mode .ghost.lead
-     rule's dark text, which is unreadable on the dark lead background. */
+      0 -1px 0 color-mix(in srgb, var(--line) 55%, transparent) inset,
+      0 22px 50px -30px rgba(70,50,20,.5),
+      0 3px 8px -4px rgba(70,50,20,.13);
+  }
+  .sdcard .txt { font-size: 14px; color: var(--prose); line-height: 1.6; margin-bottom: 15px; max-width: 58ch; }
+  .sdsteps { display: grid; gap: 9px; margin: 0 0 17px; padding: 0; }
+  .sdsteps li { list-style: none; display: flex; gap: 11px; align-items: center; font-size: 14px; color: var(--prose); }
+  .sdsteps .n { flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--well); color: var(--mari); font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+  .dl2 { display: inline-block; font-size: 14.5px; color: var(--ink); background: var(--well); border-radius: 12px; padding: 11px 20px; text-decoration: none; transition: .14s; }
+  .dl2:hover { color: var(--mari); background: color-mix(in srgb, var(--mari) 12%, var(--card)); }
   @media (prefers-color-scheme: dark) {
     .ghost,
     .ghost.lead,
@@ -401,28 +771,55 @@
       color: var(--prose);
     }
   }
-  @media(max-width:520px){ .asset{ grid-template-columns:1fr 1fr; } .devs{ grid-template-columns:1fr; } }
+  @media (max-width: 520px) {
+    .asset { grid-template-columns: 1fr 1fr; }
+    .devs { grid-template-columns: 1fr; }
+  }
+  esp-web-install-button { display: inline-flex; vertical-align: middle; }
+  .ewt-note { font-size: 13px; color: var(--label); }
+  .sdcard .txt a { color: var(--mari); text-decoration: none; }
+  .sdcard .txt a:hover { text-decoration: underline; }
 
-  esp-web-install-button{ display:inline-flex; vertical-align:middle; }
-  .flashbtn{ cursor:pointer; }
-  .ewt-note{ font-size:13px; color:var(--label); }
-
-  /* The inline FWUPDATE.BIN link fell back to the browser's default blue,
-     which clashed with the warm palette; match the other prose links. */
-  .sdcard .txt a{ color:var(--mari); text-decoration:none; }
-  .sdcard .txt a:hover{ text-decoration:underline; }
+  .foot {
+    width: min(620px, 100%);
+    margin: 24px auto 0;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--label);
+    text-align: center;
+    line-height: 2;
+  }
+  .foot a { color: var(--label); text-decoration: none; }
+  .foot a:hover { color: var(--mari); }
 </style>
 </head>
 <body>
 
 <header>
   <span class="name"><img class="mk" src="marigold.svg" alt=""> MarigoldOS</span>
-  <a href="https://github.com/Jon-Vii/marigold-os">GitHub</a>
+  <nav class="topnav" aria-label="Primary">
+    <a href="#emulator">Emulator</a>
+    <a href="#fonts">Font Studio</a>
+    <a href="#flash-section">Flash</a>
+    <a href="https://github.com/Jon-Vii/marigold-os">GitHub</a>
+  </nav>
 </header>
 
-<div class="intro">
+<div class="intro" id="emulator">
   <h1>MarigoldOS</h1>
   <p class="lead">Lightweight firmware for the Xteink X3 and X4 e-readers.</p>
+</div>
+
+<div class="emu-bar">
+  <div class="seg" role="group" aria-label="Emulated reader model">
+    <button type="button" class="on" id="emu-dev-x4" data-emu-dev="x4">Xteink X4 <span>800×480</span></button>
+    <button type="button" id="emu-dev-x3" data-emu-dev="x3">Xteink X3 <span>792×528</span></button>
+  </div>
+  <div class="emu-actions">
+    <span class="drop-hint">Drop an .epub onto the reader</span>
+    <button type="button" class="epub-btn" id="open-epub-btn">Open .epub…</button>
+    <input type="file" id="epub-file" accept=".epub,application/epub+zip" hidden>
+  </div>
 </div>
 
 <div class="device" aria-label="Simulated Xteink X4 e-reader">
@@ -439,6 +836,12 @@
     </div>
     <div class="screen">
       <canvas id="panel" width="800" height="480" role="img" aria-label="Emulated MarigoldOS screen. Use the buttons around it, or the arrow keys, Enter, Escape, and Q."></canvas>
+      <div class="drop-overlay" aria-hidden="true">
+        <div>
+          Drop .epub to open in MarigoldOS
+          <small>Parsed locally in WebAssembly · never leaves your browser</small>
+        </div>
+      </div>
       <p class="emu-error" id="emu-error" role="alert" hidden>The emulator could not load. Try reloading the page.</p>
     </div>
   </div>
@@ -452,6 +855,8 @@
   <span class="led" id="led" aria-hidden="true"></span>
 </div>
 
+<p class="emu-note" id="emu-note" role="status" aria-live="polite"></p>
+
 <div class="hints">
   <span class="kbonly"><kbd>←</kbd> <kbd>→</kbd> turn pages</span>
   <span class="kbonly"><kbd>Enter</kbd> confirm</span>
@@ -460,13 +865,118 @@
 </div>
 
 <main>
-    <p>
-      The emulator above runs the app and rendering code of MarigoldOS,
-      compiled to WebAssembly, in a simulated e-ink panel.
-    </p>
-  </main>
+  <p>
+    The emulator above runs the firmware’s own EPUB parser, Knuth–Plass line breaker,
+    Atkinson image ditherer, and UI renderer compiled to WebAssembly. Drop any
+    DRM-free <b>.epub</b> onto the screen to preview it on both X4 and X3 panels.
+  </p>
+</main>
 
-<section class="install">
+<section class="section-shell" id="fonts">
+  <h2>Custom Font Studio</h2>
+  <p class="sub">
+    Convert any TTF or OTF typeface into a MarigoldOS <b>.FNT</b> pack right in your browser—with
+    live 1-bit e-ink previews, real OpenType kerning, and zero installs.
+  </p>
+  <div class="flow">
+    <div class="stage">
+      <p class="stitle"><span class="no">1</span>Drop your font files (.ttf or .otf)</p>
+      <div class="font-grid" id="font-drop-grid">
+        <div class="fslot" data-style="0" tabindex="0" role="button" aria-label="Upload Regular font file">
+          <div class="fslot-meta">
+            <b>Regular<span class="req-tag">Required</span></b>
+            <span data-label="0">Click or drop .ttf / .otf</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="0" aria-label="Clear Regular font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="0" hidden>
+        </div>
+        <div class="fslot" data-style="1" tabindex="0" role="button" aria-label="Upload Italic font file">
+          <div class="fslot-meta">
+            <b>Italic<span class="opt-tag">Optional</span></b>
+            <span data-label="1">Falls back to Regular</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="1" aria-label="Clear Italic font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="1" hidden>
+        </div>
+        <div class="fslot" data-style="2" tabindex="0" role="button" aria-label="Upload Bold font file">
+          <div class="fslot-meta">
+            <b>Bold<span class="opt-tag">Optional</span></b>
+            <span data-label="2">Falls back to Regular</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="2" aria-label="Clear Bold font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="2" hidden>
+        </div>
+        <div class="fslot" data-style="3" tabindex="0" role="button" aria-label="Upload Bold Italic font file">
+          <div class="fslot-meta">
+            <b>Bold Italic<span class="opt-tag">Optional</span></b>
+            <span data-label="3">Falls back to Bold</span>
+          </div>
+          <button type="button" class="fslot-clear" data-clear="3" aria-label="Clear Bold Italic font">&times;</button>
+          <input type="file" accept=".ttf,.otf" data-input="3" hidden>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <p class="stitle"><span class="no">2</span>Name &amp; tune 1-bit ink threshold</p>
+      <div class="tune-grid">
+        <div class="field">
+          <label for="font-name">Display name <code id="font-name-bytes">0 / 63 B</code></label>
+          <input type="text" id="font-name" maxlength="63" placeholder="e.g. Bookerly" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="thresh-upright">Upright threshold <code id="thresh-upright-val">128</code></label>
+          <input type="range" id="thresh-upright" min="40" max="216" value="128">
+          <div class="range-scale"><span>Heavier ink</span><span>Lighter</span></div>
+        </div>
+        <div class="field">
+          <label for="thresh-italic">Italic threshold <code id="thresh-italic-val">104</code></label>
+          <input type="range" id="thresh-italic" min="40" max="216" value="104">
+          <div class="range-scale"><span>Heavier ink</span><span>Lighter</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <div class="preview-bar">
+        <p class="stitle" style="margin-bottom:0"><span class="no">3</span>Live 1-bit e-ink preview</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <div class="seg" role="group" aria-label="Preview size mode">
+            <button type="button" class="on" data-pmode="0">All 3 sizes</button>
+            <button type="button" data-pmode="1">19 px</button>
+            <button type="button" data-pmode="2">22 px</button>
+            <button type="button" data-pmode="3">26 px</button>
+          </div>
+          <div class="seg" role="group" aria-label="Preview panel geometry">
+            <button type="button" class="on" data-pdev="x4">X4</button>
+            <button type="button" data-pdev="x3">X3</button>
+          </div>
+        </div>
+      </div>
+      <div class="preview-frame">
+        <canvas id="font-preview" width="800" height="480" role="img" aria-label="Simulated 1-bit e-ink preview of your custom typeface"></canvas>
+        <div class="preview-empty" id="font-preview-empty">
+          Drop a Regular <b>.ttf</b> or <b>.otf</b> file above to inspect exact 1-bit glyph rendering, kerning, and ink weight at 19, 22, and 26 px.
+        </div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <p class="stitle"><span class="no">4</span>Export .FNT pack</p>
+      <div class="studio-acts">
+        <button type="button" class="flashbtn" id="font-download" disabled>Download .FNT pack</button>
+        <button type="button" class="reset-link" id="font-reset-thresh">Reset thresholds (128 / 104)</button>
+        <span class="studio-status" id="font-status" role="status" aria-live="polite"></span>
+      </div>
+      <p class="req">
+        Generates a complete <code>X4FT</code> v1 pack (1,631 Unicode codepoints &times; 3 sizes &times; 4 styles + OpenType kerning).
+        Copy the downloaded <b>.FNT</b> file to <code>/XTEINK/FONTS/</code> on your SD card or upload it over Wireless, then choose it in Settings &rarr; Typeface.
+      </p>
+    </div>
+  </div>
+</section>
+
+<section class="install" id="flash-section">
   <h2>Flash MarigoldOS</h2>
   <p class="sub">Install it onto your reader over USB, right from your browser.</p>
   <div class="flow">
@@ -480,7 +990,7 @@
     <div class="stage">
       <p class="stitle"><span class="no">2</span>Flash over USB</p>
       <div class="asset">
-        <div><span class="k">Version</span><b>v0.7.0</b></div>
+        <div><span class="k">Version</span><b>Latest</b></div>
         <div><span class="k">Image</span><b id="img">firmware-x4.bin</b></div>
         <div><span class="k">Size</span><b id="size">~4 MB</b></div>
       </div>
@@ -514,35 +1024,52 @@
 
 <script>
 (async function () {
-  const WIDTH = 800, HEIGHT = 480;
   const BTN = { power: 0, back: 1, ok: 2, prev: 3, next: 4, pagePrev: 5, pageNext: 6 };
   const SAVE_KEY = "x4-progress-v1";
   const ORIENTATION_BUTTONS_TOP = 1;
   const ORIENTATION_PORTRAIT_LEFT = 2;
   const ORIENTATION_PORTRAIT_RIGHT = 3;
+  const WASM_FILES = { x4: "x4_web_emulator.wasm", x3: "x3_web_emulator.wasm" };
 
   const device = document.querySelector(".device");
   const canvas = document.getElementById("panel");
   const screenCtx = canvas.getContext("2d");
+  const led = document.getElementById("led");
+  const emuNote = document.getElementById("emu-note");
+  const emuError = document.getElementById("emu-error");
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const textDecoder = new TextDecoder("utf-8");
+  const textEncoder = new TextEncoder();
 
-  // All frame compositing happens on an offscreen canvas at the panel's
-  // native 800x480; present() then scales it onto the visible canvas whose
-  // backing store matches the displayed size times devicePixelRatio. CSS
-  // used to nearest-neighbor-scale the native canvas instead, and at
-  // fractional scales that dropped single pixel rows -- visibly clipping
-  // glyph tops, bottoms, and crossbars.
+  let WIDTH = 800, HEIGHT = 480;
+  let currentDevice = "x4";
+  let wasm = null;
+  let seq = 0;
+  let busy = false;
+  let queued = null;
+  let lastEpubBytes = null;
+
+  // Offscreen canvases resized whenever panel geometry changes (X4 800x480 vs X3 792x528).
   const page = document.createElement("canvas");
-  page.width = WIDTH; page.height = HEIGHT;
   const ctx = page.getContext("2d");
+  const work = document.createElement("canvas");
+  const workCtx = work.getContext("2d");
+  const ghost = document.createElement("canvas");
+  const ghostCtx = ghost.getContext("2d");
+  let ghosting = false;
+
+  function resizeSurfaces(w, h) {
+    WIDTH = w;
+    HEIGHT = h;
+    page.width = w; page.height = h;
+    work.width = w; work.height = h;
+    ghost.width = w; ghost.height = h;
+    canvas.width = w; canvas.height = h;
+    ghosting = false;
+  }
 
   function present() {
     const dpr = window.devicePixelRatio || 1;
-    // Layout width, not getBoundingClientRect(): the portrait hold rotates
-    // and scales the device chrome with a CSS transform, and the rect of a
-    // transformed canvas is its visual box, so sizing the backing store from
-    // that undersamples the panel (fuzzy) at the wrong aspect. clientWidth
-    // ignores transforms; the browser then resamples the full-resolution
-    // canvas through the transform at device-pixel quality.
     const cssWidth = canvas.clientWidth || WIDTH;
     const width = Math.max(1, Math.round(cssWidth * dpr));
     const height = Math.max(1, Math.round((width * HEIGHT) / WIDTH));
@@ -555,14 +1082,27 @@
     screenCtx.drawImage(page, 0, 0, width, height);
   }
   addEventListener("resize", present);
-  const led = document.getElementById("led");
-  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const { instance } = await WebAssembly.instantiateStreaming(
-    fetch("x4_web_emulator.wasm")
-  );
-  const wasm = instance.exports;
-  wasm.x4_boot();
+  function readWasmString(ptrFn, lenFn) {
+    const len = lenFn();
+    if (!len) return "";
+    return textDecoder.decode(new Uint8Array(wasm.memory.buffer, ptrFn(), len));
+  }
+
+  function withWasmBytes(bytes, fn) {
+    const ptr = wasm.x4_alloc(bytes.length);
+    try {
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      return fn(ptr, bytes.length);
+    } finally {
+      wasm.x4_free(ptr, bytes.length);
+    }
+  }
+
+  function setEmuNote(text, isError = false) {
+    emuNote.textContent = text;
+    emuNote.classList.toggle("err", isError);
+  }
 
   function syncDeviceOrientation(orientation) {
     device.classList.toggle("buttons-up", orientation === ORIENTATION_BUTTONS_TOP);
@@ -573,10 +1113,6 @@
     updatePortraitSpacing();
   }
 
-  // The quarter turn is a pure transform, so the device's layout box stays
-  // landscape-shaped; grow the vertical margins by the visual overhang
-  // (rotation about the center hangs (width - height) / 2 past each edge)
-  // so the page content below moves down instead of being covered.
   function updatePortraitSpacing() {
     if (device.classList.contains("portrait")) {
       const overhang = Math.max(0, (device.offsetWidth - device.offsetHeight) / 2);
@@ -589,32 +1125,8 @@
   }
   addEventListener("resize", updatePortraitSpacing);
 
-  // Restore the shelf position saved by a previous visit.
-  try {
-    const saved = JSON.parse(localStorage.getItem(SAVE_KEY));
-    if (Array.isArray(saved) && saved.length >= 8 && saved.length <= 12) {
-      // Shorter saves predate the Font (length 8), Front buttons (length 9),
-      // Alignment (length 10), and Margins (length 11) settings; default the
-      // missing trailing words to zero.
-      wasm.x4_restore(...saved, ...Array(12 - saved.length).fill(0));
-    }
-  } catch (_) { /* fresh start */ }
-  syncDeviceOrientation(new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)[3]);
-
   const frame = () =>
     new Uint8ClampedArray(wasm.memory.buffer, wasm.x4_frame_ptr(), WIDTH * HEIGHT * 4);
-
-  // Offscreen scratch for the refresh choreography.
-  const work = document.createElement("canvas");
-  work.width = WIDTH; work.height = HEIGHT;
-  const workCtx = work.getContext("2d");
-
-  // Ghost layer: fast updates leave a faint imprint of the previous page,
-  // cleared by a full or fast-clean refresh, like the real panel.
-  const ghost = document.createElement("canvas");
-  ghost.width = WIDTH; ghost.height = HEIGHT;
-  const ghostCtx = ghost.getContext("2d");
-  let ghosting = false;
 
   function putInverted(pixels) {
     const inv = new Uint8ClampedArray(pixels);
@@ -624,6 +1136,7 @@
     ctx.putImageData(new ImageData(inv, WIDTH, HEIGHT), 0, 0);
     present();
   }
+
   function putFinal(pixels) {
     ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), WIDTH, HEIGHT), 0, 0);
     if (ghosting) {
@@ -634,14 +1147,11 @@
     present();
   }
 
-  let busy = false;
-  let queued = null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // mode: 1 full (~3.5 s real; abridged here), 2 fast (421 ms), 3 fast-clean.
   async function refresh(mode) {
-    // Own the pixels on the JS heap before the first await. A later WASM
-    // memory.grow may detach views into wasm.memory.buffer.
+    if (!wasm) return;
     const pixels = new Uint8ClampedArray(frame());
     busy = true;
     led.classList.add("on");
@@ -650,17 +1160,12 @@
         ghosting = false;
         putFinal(pixels);
       } else if (mode === 2) {
-        // A fast update does not flash: changed pixels just redraw, and a
-        // faint imprint of the outgoing page stays behind until a cleaning
-        // refresh. The panel is still busy for the rated 421 ms.
         workCtx.drawImage(page, 0, 0);
         ghostCtx.drawImage(work, 0, 0);
         ghosting = true;
         putFinal(pixels);
         await sleep(420);
       } else {
-        // FastClean is the panel's one-flicker cleaning waveform; full runs
-        // several inversion passes.
         const flashes = mode === 1 ? 3 : 1;
         for (let i = 0; i < flashes; i++) {
           putInverted(pixels);
@@ -689,19 +1194,17 @@
     }
   }
 
-  let seq = wasm.x4_frame_seq();
-  function pump() {
-    wasm.x4_tick(performance.now());
-    const now = wasm.x4_frame_seq();
-    if (now !== seq && !busy) {
-      seq = now;
-      refresh(wasm.x4_last_refresh());
-      save();
-    }
-    requestAnimationFrame(pump);
+  function save() {
+    if (!wasm) return;
+    const snap = new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12);
+    syncDeviceOrientation(snap[3]);
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify([...snap]));
+    } catch (_) { /* ignore storage quota */ }
   }
 
   function press(button) {
+    if (!wasm) return;
     if (busy) { queued = button; return; }
     wasm.x4_key(button, performance.now());
     const now = wasm.x4_frame_seq();
@@ -712,12 +1215,147 @@
     }
   }
 
-  function save() {
-    const snap = new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12);
-    syncDeviceOrientation(snap[3]);
-    localStorage.setItem(SAVE_KEY, JSON.stringify([...snap]));
+  // Instantiate either X4 or X3 wasm module, preserving settings, dropped EPUB,
+  // and any font files loaded in Font Studio.
+  const studioFaces = [null, null, null, null];
+  const wasmCache = {};
+
+  async function loadDeviceWasm(dev, carrySnapshot) {
+    const file = WASM_FILES[dev];
+    let mod = wasmCache[dev];
+    if (!mod) {
+      const resp = await fetch(file);
+      if (!resp.ok) throw new Error(`Could not load ${file} (HTTP ${resp.status})`);
+      mod = await WebAssembly.compileStreaming(resp).catch(async () => {
+        const buf = await (await fetch(file)).arrayBuffer();
+        return WebAssembly.compile(buf);
+      });
+      wasmCache[dev] = mod;
+    }
+    const instance = await WebAssembly.instantiate(mod);
+    wasm = instance.exports;
+    currentDevice = dev;
+    wasm.x4_boot();
+
+    const w = wasm.x4_width ? wasm.x4_width() : (dev === "x3" ? 792 : 800);
+    const h = wasm.x4_height ? wasm.x4_height() : (dev === "x3" ? 528 : 480);
+    resizeSurfaces(w, h);
+    device.classList.toggle("is-x3", dev === "x3");
+    device.setAttribute("aria-label", `Simulated Xteink ${dev.toUpperCase()} e-reader`);
+
+    // Restore settings & shelf position.
+    let snapToRestore = carrySnapshot;
+    if (!snapToRestore) {
+      try {
+        const saved = JSON.parse(localStorage.getItem(SAVE_KEY));
+        if (Array.isArray(saved) && saved.length >= 8 && saved.length <= 12) {
+          snapToRestore = [...saved, ...Array(12 - saved.length).fill(0)];
+        }
+      } catch (_) { /* fresh start */ }
+    }
+    if (snapToRestore) {
+      wasm.x4_restore(...snapToRestore);
+    }
+    syncDeviceOrientation(new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)[3]);
+
+    // Re-hydrate Font Studio faces into the fresh WASM instance.
+    for (let s = 0; s < 4; s++) {
+      if (studioFaces[s]) {
+        withWasmBytes(studioFaces[s], (ptr, len) => wasm.x4_font_set_face(s, ptr, len));
+      }
+    }
+
+    // Re-mount last user-dropped EPUB if one was open so X4 vs X3 comparison is instant.
+    if (lastEpubBytes) {
+      loadEpubBytes(lastEpubBytes, null, true);
+    } else {
+      seq = wasm.x4_frame_seq();
+      refresh(wasm.x4_last_refresh() || 1);
+    }
   }
 
+  function loadEpubBytes(bytes, filename, silent = false) {
+    if (!wasm) return;
+    if (!silent) setEmuNote(`Opening ${filename || "EPUB"}…`);
+    const ok = withWasmBytes(bytes, (ptr, len) => wasm.x4_load_epub(ptr, len));
+    if (ok) {
+      lastEpubBytes = bytes;
+      const title = readWasmString(wasm.x4_epub_title_ptr, wasm.x4_epub_title_len);
+      const author = readWasmString(wasm.x4_epub_author_ptr, wasm.x4_epub_author_len);
+      const byline = author ? ` by ${author}` : "";
+      setEmuNote(`Opened “${title}”${byline} on ${currentDevice.toUpperCase()} (${WIDTH}×${HEIGHT}) — also added to Library.`);
+      seq = wasm.x4_frame_seq();
+      refresh(wasm.x4_last_refresh() || 3);
+      save();
+    } else {
+      const err = readWasmString(wasm.x4_epub_error_ptr, wasm.x4_epub_error_len) || "Could not parse EPUB file.";
+      setEmuNote(`EPUB error: ${err}`, true);
+    }
+  }
+
+  async function handleEpubFile(file) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".epub")) {
+      setEmuNote(`“${file.name}” is not an .epub file.`, true);
+      return;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    loadEpubBytes(bytes, file.name);
+  }
+
+  // Device switcher buttons
+  const emuDevBtns = document.querySelectorAll("[data-emu-dev]");
+  emuDevBtns.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const target = btn.dataset.emuDev;
+      if (target === currentDevice || !wasm) return;
+      const carry = [...new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 12)];
+      emuDevBtns.forEach((b) => b.classList.toggle("on", b.dataset.emuDev === target));
+      setEmuNote(`Switching to Xteink ${target.toUpperCase()}…`);
+      try {
+        await loadDeviceWasm(target, carry);
+        if (!lastEpubBytes) {
+          setEmuNote(`Previewing Xteink ${target.toUpperCase()} (${WIDTH}×${HEIGHT}).`);
+        }
+      } catch (err) {
+        console.error("Failed to switch device", err);
+        emuDevBtns.forEach((b) => b.classList.toggle("on", b.dataset.emuDev === currentDevice));
+        setEmuNote(`Could not load ${target.toUpperCase()} emulator (${err.message}).`, true);
+      }
+    });
+  });
+
+  // EPUB file picker & drag-and-drop onto device shell
+  const epubInput = document.getElementById("epub-file");
+  document.getElementById("open-epub-btn").addEventListener("click", () => epubInput.click());
+  epubInput.addEventListener("change", () => {
+    if (epubInput.files[0]) handleEpubFile(epubInput.files[0]);
+    epubInput.value = "";
+  });
+
+  let dragDepth = 0;
+  device.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth++;
+    device.classList.add("drag-over");
+  });
+  device.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  });
+  device.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) device.classList.remove("drag-over");
+  });
+  device.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    device.classList.remove("drag-over");
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleEpubFile(file);
+  });
+
+  // Hardware key bindings
   for (const [id, code] of [
     ["k-power", BTN.power], ["k-back", BTN.back], ["k-ok", BTN.ok],
     ["k-prev", BTN.prev], ["k-next", BTN.next],
@@ -725,17 +1363,12 @@
   ]) {
     document.getElementById(id).addEventListener("click", (event) => {
       press(code);
-      // A mouse click must not leave focus on the key, or a later Enter
-      // would press that key again instead of meaning Confirm.
       if (event.detail > 0) event.currentTarget.blur();
     });
   }
-  // Keys aimed at the page's own controls keep their native meaning, so
-  // keyboard users can follow links, press buttons, and use the flasher's
-  // dialog. On the emulator's keys only Enter stays native (it presses the
-  // focused key); arrows, Escape, and Q still drive the reader.
+
   const NATIVE_KEY_TARGETS = "a[href], button, input, select, textarea, [contenteditable], " +
-    "esp-web-install-button, ewt-install-dialog";
+    "esp-web-install-button, ewt-install-dialog, .fslot";
   addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
     const control = event.composedPath().find(
@@ -752,12 +1385,290 @@
     }
   });
 
-  // First paint: the boot frame, with its full-refresh ceremony.
-  refresh(wasm.x4_last_refresh() || 1);
+  function pump() {
+    if (wasm) {
+      wasm.x4_tick(performance.now());
+      const now = wasm.x4_frame_seq();
+      if (now !== seq && !busy) {
+        seq = now;
+        refresh(wasm.x4_last_refresh());
+        save();
+      }
+    }
+    requestAnimationFrame(pump);
+  }
+
+  // ------------------------------------------------ Custom Font Studio UI
+  const fontNameInput = document.getElementById("font-name");
+  const fontNameBytes = document.getElementById("font-name-bytes");
+  const threshUpright = document.getElementById("thresh-upright");
+  const threshItalic = document.getElementById("thresh-italic");
+  const threshUprightVal = document.getElementById("thresh-upright-val");
+  const threshItalicVal = document.getElementById("thresh-italic-val");
+  const previewCanvas = document.getElementById("font-preview");
+  const previewCtx = previewCanvas.getContext("2d");
+  const previewEmpty = document.getElementById("font-preview-empty");
+  const fontDownloadBtn = document.getElementById("font-download");
+  const fontStatus = document.getElementById("font-status");
+  const previewOffscreen = document.createElement("canvas");
+  const previewOffCtx = previewOffscreen.getContext("2d");
+
+  const DEFAULT_SLOT_LABELS = [
+    "Click or drop .ttf / .otf",
+    "Falls back to Regular",
+    "Falls back to Regular",
+    "Falls back to Bold",
+  ];
+  let previewMode = 0;
+  let previewDevice = "x4";
+  let previewRaf = 0;
+
+  function setFontStatus(msg, isError = false) {
+    fontStatus.textContent = msg;
+    fontStatus.classList.toggle("err", isError);
+  }
+
+  function updateNameCounter() {
+    const byteLen = textEncoder.encode(fontNameInput.value.trim()).length;
+    fontNameBytes.textContent = `${byteLen} / 63 B`;
+    fontDownloadBtn.disabled = !studioFaces[0] || byteLen === 0 || byteLen > 63;
+  }
+
+  function scheduleFontPreview() {
+    if (previewRaf) return;
+    previewRaf = requestAnimationFrame(() => {
+      previewRaf = 0;
+      renderFontPreview();
+    });
+  }
+
+  function renderFontPreview() {
+    if (!wasm || !studioFaces[0]) {
+      previewEmpty.hidden = false;
+      return;
+    }
+    const pw = previewDevice === "x3" ? 792 : 800;
+    const ph = previewDevice === "x3" ? 528 : 480;
+    const nameBytes = textEncoder.encode(fontNameInput.value.trim() || "Custom Typeface");
+    const ok = withWasmBytes(nameBytes, (ptr, len) =>
+      wasm.x4_font_preview(
+        pw,
+        ph,
+        Number(threshUpright.value),
+        Number(threshItalic.value),
+        previewMode,
+        ptr,
+        len,
+      ),
+    );
+    if (!ok) {
+      const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+      setFontStatus(err || "Preview failed", true);
+      return;
+    }
+    previewEmpty.hidden = true;
+    const rgbaLen = wasm.x4_font_preview_len();
+    const pixels = new Uint8ClampedArray(wasm.memory.buffer, wasm.x4_font_preview_ptr(), rgbaLen);
+    previewOffscreen.width = pw;
+    previewOffscreen.height = ph;
+    previewOffCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels), pw, ph), 0, 0);
+
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = previewCanvas.clientWidth || pw;
+    const cw = Math.max(1, Math.round(cssW * dpr));
+    const ch = Math.max(1, Math.round((cw * ph) / pw));
+    if (previewCanvas.width !== cw || previewCanvas.height !== ch) {
+      previewCanvas.width = cw;
+      previewCanvas.height = ch;
+    }
+    previewCtx.imageSmoothingEnabled = true;
+    previewCtx.imageSmoothingQuality = "high";
+    previewCtx.drawImage(previewOffscreen, 0, 0, cw, ch);
+  }
+  addEventListener("resize", () => { if (studioFaces[0]) renderFontPreview(); });
+
+  function guessStyleFromName(filename) {
+    const lower = filename.toLowerCase();
+    const isBold = /bold|semibold|demi|black|heavy|medium/.test(lower);
+    const isItalic = /italic|oblique|slant/.test(lower);
+    if (isBold && isItalic) return 3;
+    if (isBold) return 2;
+    if (isItalic) return 1;
+    return 0;
+  }
+
+  async function assignFontFile(style, file) {
+    if (!wasm || !file) return;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const ok = withWasmBytes(bytes, (ptr, len) => wasm.x4_font_set_face(style, ptr, len));
+    const slot = document.querySelector(`.fslot[data-style="${style}"]`);
+    const label = document.querySelector(`[data-label="${style}"]`);
+    if (!ok) {
+      const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+      setFontStatus(`${file.name}: ${err || "Invalid font file"}`, true);
+      return;
+    }
+    studioFaces[style] = bytes;
+    slot.classList.add("filled");
+    const kb = Math.round(bytes.length / 1024);
+    label.textContent = `${file.name} (${kb} KB)`;
+    if (style === 0 && !fontNameInput.value.trim()) {
+      const detected = readWasmString(wasm.x4_font_name_ptr, wasm.x4_font_name_len);
+      if (detected) fontNameInput.value = detected;
+    }
+    setFontStatus("");
+    updateNameCounter();
+    scheduleFontPreview();
+  }
+
+  function clearFontSlot(style) {
+    studioFaces[style] = null;
+    if (wasm) wasm.x4_font_set_face(style, 0, 0);
+    const slot = document.querySelector(`.fslot[data-style="${style}"]`);
+    const label = document.querySelector(`[data-label="${style}"]`);
+    slot.classList.remove("filled");
+    label.textContent = DEFAULT_SLOT_LABELS[style];
+    updateNameCounter();
+    scheduleFontPreview();
+  }
+
+  document.querySelectorAll(".fslot").forEach((slot) => {
+    const style = Number(slot.dataset.style);
+    const input = slot.querySelector(`input[data-input="${style}"]`);
+    const clearBtn = slot.querySelector(`[data-clear="${style}"]`);
+
+    slot.addEventListener("click", (e) => {
+      if (e.target === clearBtn) return;
+      input.click();
+    });
+    slot.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        input.click();
+      }
+    });
+    clearBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearFontSlot(style);
+    });
+    input.addEventListener("change", () => {
+      if (input.files[0]) assignFontFile(style, input.files[0]);
+      input.value = "";
+    });
+    slot.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      slot.classList.add("drag");
+    });
+    slot.addEventListener("dragleave", () => slot.classList.remove("drag"));
+    slot.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      slot.classList.remove("drag");
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (files.length === 1) {
+        await assignFontFile(style, files[0]);
+      } else {
+        for (const f of files) {
+          await assignFontFile(guessStyleFromName(f.name), f);
+        }
+      }
+    });
+  });
+
+  fontNameInput.addEventListener("input", () => {
+    updateNameCounter();
+    scheduleFontPreview();
+  });
+  threshUpright.addEventListener("input", () => {
+    threshUprightVal.textContent = threshUpright.value;
+    scheduleFontPreview();
+  });
+  threshItalic.addEventListener("input", () => {
+    threshItalicVal.textContent = threshItalic.value;
+    scheduleFontPreview();
+  });
+  document.getElementById("font-reset-thresh").addEventListener("click", () => {
+    threshUpright.value = "128";
+    threshItalic.value = "104";
+    threshUprightVal.textContent = "128";
+    threshItalicVal.textContent = "104";
+    scheduleFontPreview();
+  });
+
+  document.querySelectorAll("[data-pmode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      previewMode = Number(btn.dataset.pmode);
+      document.querySelectorAll("[data-pmode]").forEach((b) => b.classList.toggle("on", b === btn));
+      scheduleFontPreview();
+    });
+  });
+  document.querySelectorAll("[data-pdev]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      previewDevice = btn.dataset.pdev;
+      document.querySelectorAll("[data-pdev]").forEach((b) => b.classList.toggle("on", b === btn));
+      scheduleFontPreview();
+    });
+  });
+
+  fontDownloadBtn.addEventListener("click", () => {
+    if (!wasm || !studioFaces[0]) return;
+    const displayName = fontNameInput.value.trim();
+    if (!displayName) {
+      setFontStatus("Enter a display name first.", true);
+      return;
+    }
+    setFontStatus("Building X4FT pack (1,631 codepoints × 12 faces)…");
+    fontDownloadBtn.disabled = true;
+    // Yield one frame so the status text paints before synchronous WASM rasterization.
+    setTimeout(() => {
+      try {
+        const nameBytes = textEncoder.encode(displayName);
+        const t0 = performance.now();
+        const ok = withWasmBytes(nameBytes, (ptr, len) =>
+          wasm.x4_font_build(
+            ptr,
+            len,
+            Number(threshUpright.value),
+            Number(threshItalic.value),
+          ),
+        );
+        if (!ok) {
+          const err = readWasmString(wasm.x4_font_error_ptr, wasm.x4_font_error_len);
+          setFontStatus(err || "Failed to build .FNT pack.", true);
+          return;
+        }
+        const packLen = wasm.x4_font_pack_len();
+        const packCopy = new Uint8Array(
+          wasm.memory.buffer,
+          wasm.x4_font_pack_ptr(),
+          packLen,
+        ).slice();
+        const safeStem = displayName
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 24) || "CUSTOM";
+        const filename = `${safeStem}.FNT`;
+        const blob = new Blob([packCopy], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        const elapsed = Math.round(performance.now() - t0);
+        setFontStatus(`Built ${filename} (${Math.round(packLen / 1024)} KB) in ${elapsed} ms.`);
+      } finally {
+        updateNameCounter();
+      }
+    }, 20);
+  });
+
+  // Boot the default X4 emulator!
+  await loadDeviceWasm("x4", null);
   requestAnimationFrame(pump);
 })().catch((error) => {
-  // Missing or blocked wasm, or no WebAssembly at all: say so on the panel
-  // instead of leaving a blank screen.
   console.error("emulator failed to start", error);
   document.getElementById("emu-error").hidden = false;
 });
