@@ -42,10 +42,10 @@ const HEADING_CX: i16 = 480;
 /// rather than the content column's value margin — the corner then reads the
 /// same in a menu as when reading. Panel-relative (the X4's historical 776).
 const FOOTER_RIGHT: i16 = WIDTH as i16 - 24;
-const ROW_STEP: i16 = 56;
+const ROW_STEP: i16 = 46;
 /// Extra vertical whitespace inserted on Library page 1 between the recent /
-/// newly-added band and the A-Z shelf (~1 em of the 22 px Literata body face).
-const RECENT_GAP_PX: i16 = 20;
+/// newly-added band and the A-Z shelf (~1.36x row step with page-1 leading).
+const RECENT_GAP_PX: i16 = 16;
 const FIRST_ROW_Y: i16 = 118;
 /// Rows the Library list shows at once. Public so the firmware slides the
 /// resident catalog window over the visible range it must stream in. The
@@ -53,9 +53,9 @@ const FIRST_ROW_Y: i16 = 118;
 /// its bottom key rail than landscape does above its footer line.
 pub const fn library_visible_rows(portrait: bool) -> usize {
     if portrait {
-        10
+        12
     } else {
-        6
+        7
     }
 }
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
@@ -407,13 +407,13 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>) {
         .then_some(usize::from(shell.library_recent_count))
         .filter(|&rc| rc > 0 && rc < total && rc < visible);
     // Trim row leading slightly on page 1 when the breathing gap is present so
-    // all 10 portrait / 6 landscape rows still land on the same bottom baseline
-    // as uniform A-Z pages (624 vs 622 portrait; exact 398 landscape).
+    // all 12 portrait / 7 landscape rows still land on the same bottom baseline
+    // as uniform A-Z pages (629 vs 624 portrait; 398 vs 394 landscape).
     let row_step = if recent_break.is_some() {
         if layout.portrait {
-            54
+            45
         } else {
-            52
+            44
         }
     } else {
         ROW_STEP
@@ -1829,20 +1829,20 @@ mod tests {
 
     #[test]
     fn library_scroll_start_uses_paged_scrolling() {
-        // Landscape: 6 rows per page.
-        assert_eq!(library_scroll_start(0, 14, false), 0);
-        assert_eq!(library_scroll_start(5, 14, false), 0);
-        assert_eq!(library_scroll_start(6, 14, false), 6);
-        assert_eq!(library_scroll_start(11, 14, false), 6);
-        assert_eq!(library_scroll_start(12, 14, false), 12);
-        assert_eq!(library_scroll_start(13, 14, false), 12);
-        // Portrait: 10 rows per page.
-        assert_eq!(library_scroll_start(0, 23, true), 0);
-        assert_eq!(library_scroll_start(9, 23, true), 0);
-        assert_eq!(library_scroll_start(10, 23, true), 10);
-        assert_eq!(library_scroll_start(19, 23, true), 10);
-        assert_eq!(library_scroll_start(20, 23, true), 20);
-        assert_eq!(library_scroll_start(99, 23, true), 20);
+        // Landscape: 7 rows per page.
+        assert_eq!(library_scroll_start(0, 16, false), 0);
+        assert_eq!(library_scroll_start(6, 16, false), 0);
+        assert_eq!(library_scroll_start(7, 16, false), 7);
+        assert_eq!(library_scroll_start(13, 16, false), 7);
+        assert_eq!(library_scroll_start(14, 16, false), 14);
+        assert_eq!(library_scroll_start(15, 16, false), 14);
+        // Portrait: 12 rows per page.
+        assert_eq!(library_scroll_start(0, 27, true), 0);
+        assert_eq!(library_scroll_start(11, 27, true), 0);
+        assert_eq!(library_scroll_start(12, 27, true), 12);
+        assert_eq!(library_scroll_start(23, 27, true), 12);
+        assert_eq!(library_scroll_start(24, 27, true), 24);
+        assert_eq!(library_scroll_start(99, 27, true), 24);
         assert_eq!(library_scroll_start(0, 0, true), 0);
     }
 
@@ -1905,11 +1905,11 @@ mod tests {
         };
 
         // In landscape with recent_count = 2, row 2 ("A Christmas Carol") sits
-        // at 118 + 2*52 + 20 = 242, leaving a clean ink-free gap band above its
-        // cap height between row 1 (y = 170) and row 2 (y = 242).
+        // at 118 + 2*44 + 16 = 222, leaving a clean ink-free gap band above its
+        // cap height between row 1 (y = 162) and row 2 (y = 222).
         let (fb_gap, layout) = render(2, UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape);
         let (fb_plain, _) = render(0, UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape);
-        // Row 2 with gap is shifted down vs plain (where row 2 is at 118 + 112 = 230).
+        // Row 2 with gap is shifted down vs plain (where row 2 is at 118 + 92 = 210).
         let ink_at = |fb: &Framebuffer, y0: i16, y1: i16| -> usize {
             let mut n = 0;
             for y in y0 as usize..y1 as usize {
@@ -1922,14 +1922,14 @@ mod tests {
             n
         };
         assert_eq!(
-            ink_at(&fb_gap, 180, 222),
+            ink_at(&fb_gap, 170, 202),
             0,
             "breathing gap must stay blank"
         );
-        assert!(ink_at(&fb_gap, 226, 246) > 0, "row 2 sits at y = 242");
+        assert!(ink_at(&fb_gap, 206, 226) > 0, "row 2 sits at y = 222");
         assert!(
-            ink_at(&fb_plain, 214, 234) > 0,
-            "plain row 2 sits at y = 230"
+            ink_at(&fb_plain, 194, 214) > 0,
+            "plain row 2 sits at y = 210"
         );
     }
 }
