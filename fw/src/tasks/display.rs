@@ -108,9 +108,16 @@ pub async fn run(
         ConstStaticCell::new(crate::custom_font::BitmapCache::new());
     let font_bitmaps = FONT_BITMAPS.take();
 
+    let mut deferred_boot = DeferredBoot::default();
+
     esp_println::println!("display: init start");
     loop {
-        match display_flush::init_panel(&mut epd).await {
+        let init_result = if woke_on_sleep_screen.is_some() {
+            display_flush::init_panel_wake(&mut epd).await
+        } else {
+            display_flush::init_panel(&mut epd).await
+        };
+        match init_result {
             Ok(()) => break,
             Err(error) => {
                 esp_println::println!("display: init failed: {:?}; retrying", error);
@@ -127,19 +134,24 @@ pub async fn run(
     // One-shot firmware self-update: if the card holds a pending image, flash it
     // into the inactive OTA slot and reboot into it before the reader starts.
     // Runs here because SD access lives behind this task's shared SPI bus, and
-    // the radio is still idle so the flash writes are safe.
-    match crate::sd_session::with_root(
-        &mut epd,
-        &mut sd_cs,
-        crate::ota_update::apply_pending_update,
-    ) {
-        Ok(true) => {
-            esp_println::println!("display: firmware update staged; resetting");
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
-            esp_hal::system::software_reset();
+    // the radio is still idle so the flash writes are safe. Skipped on a
+    // deep-sleep wake (`wake_mark` is set only on sleep screen completion and
+    // trusted only on CoreDeepSleep; staged firmware updates always perform a
+    // software reset).
+    if woke_on_sleep_screen.is_none() {
+        match crate::sd_session::with_root(
+            &mut epd,
+            &mut sd_cs,
+            crate::ota_update::apply_pending_update,
+        ) {
+            Ok(true) => {
+                esp_println::println!("display: firmware update staged; resetting");
+                embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+                esp_hal::system::software_reset();
+            }
+            Ok(false) => {}
+            Err(e) => esp_println::println!("display: update check skipped: {:?}", e),
         }
-        Ok(false) => {}
-        Err(e) => esp_println::println!("display: update check skipped: {:?}", e),
     }
 
     // Flash-path self-test (feature `ota-selftest` only, off in release): copy
@@ -188,9 +200,13 @@ pub async fn run(
             (progress_at, idle_at) => progress_at.or(idle_at),
         };
         let stage_due = next_page.due(idle_at.is_some());
-        // Queued commands go first; a reader continuation or a page to
-        // stage runs once a millisecond passes without one.
-        let incoming = if pending_reader.is_some() || stage_due {
+        let deferred_due = refresh_planner.last_request().is_some()
+            && !sync_session.active()
+            && deferred_boot.has_background_work()
+            && !stage_due;
+        // Queued commands go first; a reader continuation, a page to stage, or
+        // deferred post-wake boot checks run once a millisecond passes without one.
+        let incoming = if pending_reader.is_some() || stage_due || deferred_due {
             match select(
                 select(DISPLAY_COMMANDS.receive(), STORAGE_COMMANDS.receive()),
                 embassy_time::Timer::after_millis(1),
@@ -250,6 +266,16 @@ pub async fn run(
                     prev_prestaged = false;
                 }
                 crate::stack_probe::report("stage");
+            } else if deferred_due {
+                run_deferred_boot(
+                    &mut epd,
+                    &mut sd_cs,
+                    sd_library,
+                    font_metrics,
+                    font_bitmaps,
+                    &mut deferred_boot,
+                    refresh_planner.last_request(),
+                );
             } else if idle_at.is_some_and(|at| at <= now) {
                 prepare_while_idle(
                     &mut epd,
@@ -293,6 +319,14 @@ pub async fn run(
                 // Skipped once the sync session is running.
                 if !sync_session.active() {
                     if request.view == AppView::Library {
+                        if deferred_boot.catalog_drift || deferred_boot.catalog_stale {
+                            flush_deferred_library_drift(
+                                &mut epd,
+                                &mut sd_cs,
+                                sd_library,
+                                &mut deferred_boot,
+                            );
+                        }
                         crate::library_sd::ensure_library_window(
                             &mut epd,
                             &mut sd_cs,
@@ -300,24 +334,39 @@ pub async fn run(
                             request.selection,
                             app_core::is_portrait(request.orientation),
                         );
-                    } else if ReaderSource::from_book_id(request.book_id).is_sd() {
-                        if let Some(index) = ReaderStore::selected_book_index(request.book_id) {
-                            if content_context_changed {
-                                crate::library_sd::load_active_entry(
-                                    &mut epd, &mut sd_cs, sd_library, index,
-                                );
-                            }
-                            // Long TOCs are windowed like the catalog; slide
-                            // the window over the rows this render will show.
-                            if request.view == AppView::Chapters && sd_library.text_holds_toc() {
-                                reader_cache::ensure_toc_window(
-                                    &mut epd,
-                                    &mut sd_cs,
-                                    sd_library,
-                                    index,
-                                    request.selection as usize,
-                                    app_core::is_portrait(request.orientation),
-                                );
+                    } else {
+                        if request.view == AppView::Settings && deferred_boot.fonts {
+                            flush_deferred_fonts(
+                                &mut epd,
+                                &mut sd_cs,
+                                sd_library,
+                                font_metrics,
+                                font_bitmaps,
+                                &mut deferred_boot,
+                            );
+                        } else if request.view == AppView::Wireless && deferred_boot.wifi {
+                            flush_deferred_wifi(&mut epd, &mut sd_cs, &mut deferred_boot);
+                        }
+                        if ReaderSource::from_book_id(request.book_id).is_sd() {
+                            if let Some(index) = ReaderStore::selected_book_index(request.book_id) {
+                                if content_context_changed {
+                                    crate::library_sd::load_active_entry(
+                                        &mut epd, &mut sd_cs, sd_library, index,
+                                    );
+                                }
+                                // Long TOCs are windowed like the catalog; slide
+                                // the window over the rows this render will show.
+                                if request.view == AppView::Chapters && sd_library.text_holds_toc()
+                                {
+                                    reader_cache::ensure_toc_window(
+                                        &mut epd,
+                                        &mut sd_cs,
+                                        sd_library,
+                                        index,
+                                        request.selection as usize,
+                                        app_core::is_portrait(request.orientation),
+                                    );
+                                }
                             }
                         }
                     }
@@ -345,7 +394,7 @@ pub async fn run(
 
                 if !panel_ready {
                     esp_println::println!("display: wake init start");
-                    if let Err(error) = display_flush::init_panel(&mut epd).await {
+                    if let Err(error) = display_flush::init_panel_wake(&mut epd).await {
                         esp_println::println!("display: wake init failed: {:?}", error);
                         prev_prestaged = false;
                         send_required_display_event(&DisplayEvent::Failed);
@@ -657,6 +706,7 @@ pub async fn run(
                 handle_storage_command(
                     command,
                     reader_page_already_rendered,
+                    woke_on_sleep_screen,
                     &mut epd,
                     &mut sd_cs,
                     sd_library,
@@ -667,6 +717,7 @@ pub async fn run(
                     &mut progress,
                     &mut state_restored,
                     &mut pending_reader,
+                    &mut deferred_boot,
                 );
                 crate::stack_probe::report("storage");
             }
@@ -1088,6 +1139,7 @@ fn open_loading_plate_request(
 fn handle_storage_command(
     command: StorageCommand,
     reader_page_already_rendered: bool,
+    woke_on_sleep_screen: Option<crate::wake_mark::SleepScreen>,
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
     sd_library: &mut ReaderStore,
@@ -1098,6 +1150,7 @@ fn handle_storage_command(
     progress: &mut ProgressJournal,
     state_restored: &mut bool,
     pending_reader: &mut Option<StorageCommand>,
+    deferred_boot: &mut DeferredBoot,
 ) {
     let is_open_book = matches!(command, StorageCommand::OpenBook { .. });
     // The session decides what may run: progress writes stay alive during a
@@ -1138,54 +1191,27 @@ fn handle_storage_command(
             }
         }
         StorageCommand::LoadCatalogCache => {
-            // Boot-time probe: name the saved network so the Wireless
-            // screen can offer connect/forget honestly. The command runs
-            // once per boot, before any session can start.
-            if let Some(record) = reader_cache::load_wifi_credentials(epd, sd_cs) {
-                let ssid = app_core::WifiSsid {
-                    bytes: record.ssid,
-                    len: record.ssid_len,
-                };
-                esp_println::println!("wifi: saved network '{}'", ssid.as_str());
-                let _ = crate::SYNC_EVENTS.try_send(crate::SyncEvent::NetworkSaved(ssid));
-            } else {
-                esp_println::println!("wifi: no saved network");
-            }
-            reader_cache::load_custom_font_manifest(epd, sd_cs, sd_library);
-            font_metrics.clear();
-            font_bitmaps.clear();
-            send_library_event(&LibraryEvent::CustomFont {
-                count: sd_library.custom_font_count(),
-            });
-            if crate::library_sd::load_catalog_cache(epd, sd_cs, sd_library) {
-                // Restored goes out first so the very next Home repaint
-                // already shows the saved book; the Scanned default then
-                // sees an SD book active and leaves it alone.
-                restore_saved_state(epd, sd_cs, sd_library, font_bitmaps, state_restored);
-                // With nothing restored, the title page defaults to the first
-                // book; the cached load reads no list entries, so stage its
-                // record for the label.
-                if sd_library.active_index().is_none() && !sd_library.catalog_is_empty() {
-                    crate::library_sd::load_active_entry(epd, sd_cs, sd_library, 0);
-                }
-                let count = sd_library.catalog_count_u16();
-                send_library_event(&LibraryEvent::Scanned { count });
-            } else {
-                let _ = STORAGE_COMMANDS.try_send(StorageCommand::RefreshCatalog);
-            }
+            load_catalog_cache_and_restore(
+                epd,
+                sd_cs,
+                sd_library,
+                font_metrics,
+                font_bitmaps,
+                state_restored,
+                woke_on_sleep_screen,
+                deferred_boot,
+            );
         }
         StorageCommand::RefreshCatalog => {
-            reader_cache::load_custom_font_manifest(epd, sd_cs, sd_library);
-            font_metrics.clear();
-            font_bitmaps.clear();
-            send_library_event(&LibraryEvent::CustomFont {
-                count: sd_library.custom_font_count(),
-            });
-            crate::library_sd::scan_books(epd, sd_cs, sd_library);
-            restore_saved_state(epd, sd_cs, sd_library, font_bitmaps, state_restored);
-            send_library_event(&LibraryEvent::Scanned {
-                count: sd_library.catalog_count_u16(),
-            });
+            refresh_catalog_and_restore(
+                epd,
+                sd_cs,
+                sd_library,
+                font_metrics,
+                font_bitmaps,
+                state_restored,
+                deferred_boot,
+            );
         }
         StorageCommand::OpenBook {
             request_id,
@@ -1731,116 +1757,562 @@ fn source_identity(library: &ReaderStore, book_id: u32) -> (u32, u32) {
     library.source_identity(book_id)
 }
 
-/// One boot-time attempt to map durable reader state back onto the scanned
-/// catalog by stable source identity (path hash + byte size) and hand the
-/// saved position to the app as a `Restored` event. The volatile book id
-/// stored in the record is never trusted directly.
-fn restore_saved_state(
-    epd: &mut Epd,
-    sd_cs: &mut Output<'static>,
+/// Non-critical boot checks deferred past the first page paint on a deep-sleep
+/// wake (Wi-Fi SSID probe, custom-font manifest when reading in a built-in
+/// face, and the full card-wide catalog drift walk). Runs in one warm SD
+/// session right after the first render settles, or on-demand if the user
+/// opens Library, Settings, or Wireless first.
+#[derive(Clone, Copy, Default)]
+struct DeferredBoot {
+    wifi: bool,
+    fonts: bool,
+    catalog_drift: bool,
+    catalog_stale: bool,
+}
+
+impl DeferredBoot {
+    fn has_background_work(&self) -> bool {
+        self.wifi || self.fonts || self.catalog_drift
+    }
+}
+
+struct RestoredBootState {
+    index: u16,
+    record: AppStateRecord,
+    restored_family: u8,
+    restored_custom_index: u8,
+    page_count: u32,
+}
+
+struct BootSessionOutcome {
+    wifi: Option<hal_ext::nvm::WifiCredentialsRecord>,
+    fonts_loaded: bool,
+    catalog_loaded: bool,
+    restored: Option<RestoredBootState>,
+    attempted_restore: bool,
+}
+
+fn emit_saved_wifi(record: Option<hal_ext::nvm::WifiCredentialsRecord>) {
+    if let Some(record) = record {
+        let ssid = app_core::WifiSsid {
+            bytes: record.ssid,
+            len: record.ssid_len,
+        };
+        esp_println::println!("wifi: saved network '{}'", ssid.as_str());
+        let _ = crate::SYNC_EVENTS.try_send(crate::SyncEvent::NetworkSaved(ssid));
+    } else {
+        esp_println::println!("wifi: no saved network");
+    }
+}
+
+fn emit_restored_event(restored: &RestoredBootState) {
+    send_required_library_event(&LibraryEvent::Restored {
+        book_id: ReaderSource::sd(restored.index).book_id(),
+        chapter: restored.record.chapter,
+        page: restored.record.screen,
+        page_count: restored.page_count,
+        reading_orientation: restored.record.reading_orientation,
+        refresh_policy: restored.record.refresh_policy,
+        font_size: restored.record.font_size,
+        line_spacing: restored.record.line_spacing,
+        font_weight: restored.record.font_weight,
+        font_family: restored.restored_family,
+        custom_font_index: restored.restored_custom_index,
+        front_buttons: restored.record.front_buttons,
+        alignment: restored.record.alignment,
+        margins: restored.record.margins,
+    });
+}
+
+fn type_settings_from_record(record: AppStateRecord, family: u8) -> display::font::TypeSettings {
+    display::font::TypeSettings {
+        size: display::font::FontSize::from_u8(record.font_size)
+            .unwrap_or(display::font::FontSize::Medium),
+        spacing: display::font::LineSpacing::from_u8(record.line_spacing)
+            .unwrap_or(display::font::LineSpacing::Normal),
+        weight: display::font::FontWeight::from_u8(record.font_weight)
+            .unwrap_or(display::font::FontWeight::Normal),
+        family: display::font::FontFamily::from_u8(family)
+            .unwrap_or(display::font::FontFamily::Literata),
+        alignment: display::font::Alignment::from_u8(record.alignment)
+            .unwrap_or(display::font::Alignment::Justified),
+        margins: display::font::Margins::from_u8(record.margins)
+            .unwrap_or(display::font::Margins::Narrow),
+    }
+}
+
+fn resolve_restored_font_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &embedded_sdmmc::Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    record: AppStateRecord,
     library: &mut ReaderStore,
     font_bitmaps: &mut crate::custom_font::BitmapCache,
-    state_restored: &mut bool,
-) {
-    if *state_restored || library.catalog_is_empty() {
-        return;
+    fonts_loaded: &mut bool,
+) -> (u8, u8)
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: embedded_sdmmc::TimeSource,
+{
+    if record.font_family != display::font::FontFamily::Custom as u8 {
+        return (record.font_family, 0);
     }
-    *state_restored = true;
-    let Some(record) = reader_cache::load_app_state(epd, sd_cs) else {
-        esp_println::println!("restore: no usable durable state");
-        return;
-    };
-    let hint = ReaderSource::from_book_id(record.book_id).sd_index();
-    let Some(index) = crate::library_sd::find_index_by_identity(
-        epd,
-        sd_cs,
-        record.source_hash,
-        record.source_size,
-        hint,
-    ) else {
-        esp_println::println!(
-            "restore: no catalog match hash={:08x} size={}",
-            record.source_hash,
-            record.source_size
-        );
-        return;
-    };
-    esp_println::println!(
-        "restore: index={} chapter={} screen={}",
-        index,
-        record.chapter,
-        record.screen
-    );
-    // Match the saved custom font by pack identity so adding/reordering .FNT
-    // files on the SD card restores the exact typeface. Legacy V4/V5 records
-    // carry identity 0 and fall back to slot 0 when any pack is installed.
-    let (restored_family, restored_custom_index) = if record.font_family
-        == display::font::FontFamily::Custom as u8
-    {
-        if record.custom_font_identity != 0 {
-            if let Some(slot) = library.find_custom_font_by_identity(record.custom_font_identity) {
-                (record.font_family, slot)
-            } else {
-                (display::font::FontFamily::Literata as u8, 0)
-            }
-        } else if library.custom_font_available() {
-            (record.font_family, 0)
+    if !*fonts_loaded {
+        reader_cache::load_custom_font_manifest_from_root(root, library);
+        *fonts_loaded = true;
+    }
+    let (restored_family, restored_custom_index) = if record.custom_font_identity != 0 {
+        if let Some(slot) = library.find_custom_font_by_identity(record.custom_font_identity) {
+            (record.font_family, slot)
         } else {
             (display::font::FontFamily::Literata as u8, 0)
         }
-    } else {
+    } else if library.custom_font_available() {
         (record.font_family, 0)
+    } else {
+        (display::font::FontFamily::Literata as u8, 0)
     };
     if restored_family == display::font::FontFamily::Custom as u8 {
         if library.select_custom_font(restored_custom_index) {
             font_bitmaps.clear();
         }
-        reader_cache::ensure_active_custom_font_faces(epd, sd_cs, library);
+        reader_cache::ensure_active_custom_font_faces_from_root(root, library);
     }
-    // Stage the restored book's catalog entry so the colophon/page-count reads
-    // below resolve it, and so the first Home paint names it before any open.
-    crate::library_sd::load_active_entry(epd, sd_cs, library, usize::from(index));
-    // Resolve the chapter title now so wake-to-Home (rendered before the book
-    // is opened) names the chapter; without this the colophon shows a numeral
-    // until the book is first opened this session.
-    reader_cache::load_chapter_title(epd, sd_cs, usize::from(index), record.chapter, library);
-    // The book's total page count, so the Home progress bar has a denominator
-    // on wake before the book is opened (read from the cache index header).
-    let page_count = restored_page_count(epd, sd_cs, usize::from(index), library, record.screen);
-    send_required_library_event(&LibraryEvent::Restored {
-        book_id: ReaderSource::sd(index).book_id(),
-        chapter: record.chapter,
-        page: record.screen,
-        page_count,
-        reading_orientation: record.reading_orientation,
-        refresh_policy: record.refresh_policy,
-        font_size: record.font_size,
-        line_spacing: record.line_spacing,
-        font_weight: record.font_weight,
-        font_family: restored_family,
-        custom_font_index: restored_custom_index,
-        front_buttons: record.front_buttons,
-        alignment: record.alignment,
-        margins: record.margins,
+    (restored_family, restored_custom_index)
+}
+
+/// Consolidated single-session boot/wake catalog load and state restore.
+/// On a deep-sleep wake into Reading, opens ONE SD session to read `STATEA/B`,
+/// validate `CATALOG.BIN`, stage the active book, and preload its verified V2
+/// cache section into RAM so the following `OpenBook` is an instant RAM hit.
+/// Non-critical boot checks (`WIFIA/B`, `/FONTS` when unused, and the full
+/// card-wide `catalog_matches_card` walk) are deferred until after the first
+/// page paints.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_catalog_cache_and_restore(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    state_restored: &mut bool,
+    woke_on_sleep_screen: Option<crate::wake_mark::SleepScreen>,
+    deferred_boot: &mut DeferredBoot,
+) {
+    let start = Instant::now();
+    let fast_wake = woke_on_sleep_screen.is_some();
+    let wake_into_reading = woke_on_sleep_screen.is_some_and(|screen| screen.reading);
+    esp_println::println!("sd: catalog cache load start");
+    sd_library.clear_catalog();
+    let already_restored = *state_restored;
+
+    let outcome = crate::sd_session::with_root(epd, sd_cs, |root| {
+        let wifi = if !fast_wake {
+            crate::reader_cache_files::read_wifi_file(root)
+        } else {
+            None
+        };
+        let mut fonts_loaded = false;
+        if !wake_into_reading {
+            reader_cache::load_custom_font_manifest_from_root(root, sd_library);
+            fonts_loaded = true;
+        }
+        if !fast_wake && !crate::library_sd::catalog_matches_card(root) {
+            return BootSessionOutcome {
+                wifi,
+                fonts_loaded,
+                catalog_loaded: false,
+                restored: None,
+                attempted_restore: false,
+            };
+        }
+        let saved_state = if !already_restored {
+            crate::reader_cache_files::read_state_file(root)
+        } else {
+            None
+        };
+        let identity = saved_state.map(|record| {
+            (
+                record.source_hash,
+                record.source_size,
+                ReaderSource::from_book_id(record.book_id).sd_index(),
+            )
+        });
+        let Ok(matched_index) =
+            crate::library_sd::load_catalog_and_resolve_from_root(root, sd_library, identity)
+        else {
+            return BootSessionOutcome {
+                wifi,
+                fonts_loaded,
+                catalog_loaded: false,
+                restored: None,
+                attempted_restore: false,
+            };
+        };
+        let attempted_restore = !already_restored && !sd_library.catalog_is_empty();
+        let restored = match (saved_state, matched_index) {
+            (Some(record), Some(index)) => {
+                esp_println::println!(
+                    "restore: index={} chapter={} screen={}",
+                    index,
+                    record.chapter,
+                    record.screen
+                );
+                let (restored_family, restored_custom_index) = resolve_restored_font_from_root(
+                    root,
+                    record,
+                    sd_library,
+                    font_bitmaps,
+                    &mut fonts_loaded,
+                );
+                let mut preloaded = false;
+                if wake_into_reading {
+                    let type_settings = type_settings_from_record(record, restored_family);
+                    let portrait = app_core::is_portrait(
+                        display_orientation_from_u8(record.reading_orientation)
+                            .unwrap_or(DisplayOrientation::LandscapeButtonsBottom),
+                    );
+                    sd_library.set_layout(type_settings, portrait);
+                    preloaded = reader_cache::try_preload_v2_book_from_root(
+                        root,
+                        sd_library,
+                        usize::from(index),
+                        record.chapter,
+                        record.screen,
+                    );
+                }
+                let page_count = if preloaded {
+                    if record.screen >= crate::reader_store::PROVISIONAL_PAGE_FLOOR {
+                        0
+                    } else {
+                        sd_library.book_total_pages
+                    }
+                } else {
+                    reader_cache::load_chapter_title_from_root(
+                        root,
+                        usize::from(index),
+                        record.chapter,
+                        sd_library,
+                    );
+                    if record.screen >= crate::reader_store::PROVISIONAL_PAGE_FLOOR {
+                        0
+                    } else {
+                        reader_cache::restore_book_page_count_from_root(
+                            root,
+                            usize::from(index),
+                            sd_library,
+                        )
+                    }
+                };
+                Some(RestoredBootState {
+                    index,
+                    record,
+                    restored_family,
+                    restored_custom_index,
+                    page_count,
+                })
+            }
+            (Some(record), None) if attempted_restore => {
+                esp_println::println!(
+                    "restore: no catalog match hash={:08x} size={}",
+                    record.source_hash,
+                    record.source_size
+                );
+                None
+            }
+            (None, _) if attempted_restore => {
+                esp_println::println!("restore: no usable durable state");
+                None
+            }
+            _ => None,
+        };
+        BootSessionOutcome {
+            wifi,
+            fonts_loaded,
+            catalog_loaded: true,
+            restored,
+            attempted_restore,
+        }
+    })
+    .unwrap_or(BootSessionOutcome {
+        wifi: None,
+        fonts_loaded: false,
+        catalog_loaded: false,
+        restored: None,
+        attempted_restore: false,
+    });
+
+    if fast_wake {
+        deferred_boot.wifi = true;
+    } else {
+        emit_saved_wifi(outcome.wifi);
+    }
+    if outcome.fonts_loaded {
+        font_metrics.clear();
+        font_bitmaps.clear();
+        send_library_event(&LibraryEvent::CustomFont {
+            count: sd_library.custom_font_count(),
+        });
+    } else {
+        deferred_boot.fonts = true;
+    }
+    crate::library_sd::finish_catalog_load(sd_library, outcome.catalog_loaded, start);
+    if outcome.catalog_loaded {
+        if fast_wake {
+            deferred_boot.catalog_drift = true;
+        }
+        if outcome.attempted_restore {
+            *state_restored = true;
+        }
+        // Restored goes out first so the very next repaint already shows the
+        // saved book; the Scanned default then sees an SD book active and
+        // leaves it alone.
+        if let Some(restored) = &outcome.restored {
+            emit_restored_event(restored);
+        }
+        let count = sd_library.catalog_count_u16();
+        send_library_event(&LibraryEvent::Scanned { count });
+    } else {
+        let _ = STORAGE_COMMANDS.try_send(StorageCommand::RefreshCatalog);
+    }
+}
+
+/// Consolidated single-session catalog scan + initial state restore.
+#[inline(never)]
+fn refresh_catalog_and_restore(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    state_restored: &mut bool,
+    deferred_boot: &mut DeferredBoot,
+) {
+    let start = Instant::now();
+    esp_println::println!("sd: scan start");
+    sd_library.status = crate::reader_store::LibraryScanStatus::Scanning;
+    let already_restored = *state_restored;
+
+    let (status, restored, attempted_restore) = crate::sd_session::with_root(epd, sd_cs, |root| {
+        reader_cache::load_custom_font_manifest_from_root(root, sd_library);
+        let status = crate::library_sd::scan_books_from_root(root, sd_library);
+        let mut restored = None;
+        let mut attempted_restore = false;
+        if !already_restored && !sd_library.catalog_is_empty() {
+            attempted_restore = true;
+            if let Some(record) = crate::reader_cache_files::read_state_file(root) {
+                let hint = ReaderSource::from_book_id(record.book_id).sd_index();
+                if let Some(index) = crate::library_sd::catalog_file::find_in_catalog(
+                    root,
+                    record.source_hash,
+                    record.source_size,
+                    hint,
+                ) {
+                    esp_println::println!(
+                        "restore: index={} chapter={} screen={}",
+                        index,
+                        record.chapter,
+                        record.screen
+                    );
+                    let mut fonts_loaded = true;
+                    let (restored_family, restored_custom_index) = resolve_restored_font_from_root(
+                        root,
+                        record,
+                        sd_library,
+                        font_bitmaps,
+                        &mut fonts_loaded,
+                    );
+                    crate::library_sd::load_active_entry_from_root(
+                        root,
+                        sd_library,
+                        usize::from(index),
+                    );
+                    reader_cache::load_chapter_title_from_root(
+                        root,
+                        usize::from(index),
+                        record.chapter,
+                        sd_library,
+                    );
+                    let page_count = if record.screen >= crate::reader_store::PROVISIONAL_PAGE_FLOOR
+                    {
+                        0
+                    } else {
+                        reader_cache::restore_book_page_count_from_root(
+                            root,
+                            usize::from(index),
+                            sd_library,
+                        )
+                    };
+                    restored = Some(RestoredBootState {
+                        index,
+                        record,
+                        restored_family,
+                        restored_custom_index,
+                        page_count,
+                    });
+                } else {
+                    esp_println::println!(
+                        "restore: no catalog match hash={:08x} size={}",
+                        record.source_hash,
+                        record.source_size
+                    );
+                }
+            } else {
+                esp_println::println!("restore: no usable durable state");
+            }
+        }
+        (status, restored, attempted_restore)
+    })
+    .unwrap_or_else(|err| {
+        esp_println::println!("sd: session failed: {:?}", err);
+        (crate::reader_store::LibraryScanStatus::Error, None, false)
+    });
+
+    sd_library.status = if status == crate::reader_store::LibraryScanStatus::Error
+        && !sd_library.catalog_is_empty()
+    {
+        crate::reader_store::LibraryScanStatus::Ready
+    } else {
+        status
+    };
+    esp_println::println!("sd: scan complete, {} epub(s)", sd_library.catalog_count());
+    esp_println::println!(
+        "bench: storage_catalog action=scan status={:?} count={} elapsed_ms={} t_ms={}",
+        sd_library.status,
+        sd_library.catalog_count(),
+        start.elapsed().as_millis(),
+        Instant::now().as_millis(),
+    );
+    deferred_boot.fonts = false;
+    deferred_boot.catalog_drift = false;
+    deferred_boot.catalog_stale = false;
+    font_metrics.clear();
+    font_bitmaps.clear();
+    send_library_event(&LibraryEvent::CustomFont {
+        count: sd_library.custom_font_count(),
+    });
+    if attempted_restore {
+        *state_restored = true;
+    }
+    if let Some(restored) = &restored {
+        emit_restored_event(restored);
+    }
+    send_library_event(&LibraryEvent::Scanned {
+        count: sd_library.catalog_count_u16(),
     });
 }
 
-/// The saved book's page count for Home's progress, read from its index at
-/// restore. A provisional page (laid out ahead of the rest of the book) has
-/// no place in the total yet: 0 lets Home fall back rather than show it
-/// full.
-fn restored_page_count(
+/// Run deferred wake boot checks in one warm SD session after the first screen
+/// has settled. Never clears or rebuilds the catalog mid-read: if drift is
+/// detected while in Reading, marks `catalog_stale` so Library rescans on open.
+#[inline(never)]
+fn run_deferred_boot(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
-    index: usize,
-    library: &ReaderStore,
-    page: u32,
-) -> u32 {
-    if page >= crate::reader_store::PROVISIONAL_PAGE_FLOOR {
-        0
-    } else {
-        reader_cache::restore_book_page_count(epd, sd_cs, index, library)
+    sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    deferred: &mut DeferredBoot,
+    last_request: Option<RenderRequest>,
+) {
+    let want_wifi = deferred.wifi;
+    let want_fonts = deferred.fonts;
+    let want_drift = deferred.catalog_drift;
+    deferred.wifi = false;
+    deferred.fonts = false;
+    deferred.catalog_drift = false;
+
+    let result = crate::sd_session::with_root(epd, sd_cs, |root| {
+        let wifi = if want_wifi {
+            crate::reader_cache_files::read_wifi_file(root)
+        } else {
+            None
+        };
+        if want_fonts {
+            reader_cache::load_custom_font_manifest_from_root(root, sd_library);
+        }
+        let drifted = if want_drift {
+            !crate::library_sd::catalog_matches_card(root)
+        } else {
+            false
+        };
+        (wifi, drifted)
+    });
+    let Ok((wifi, drifted)) = result else {
+        return;
+    };
+    if want_wifi {
+        emit_saved_wifi(wifi);
     }
+    if want_fonts {
+        font_metrics.clear();
+        font_bitmaps.clear();
+        send_library_event(&LibraryEvent::CustomFont {
+            count: sd_library.custom_font_count(),
+        });
+    }
+    if drifted {
+        deferred.catalog_stale = true;
+        if last_request.is_some_and(|req| req.view != AppView::Reading) {
+            let _ = STORAGE_COMMANDS.try_send(StorageCommand::RefreshCatalog);
+        }
+    }
+}
+
+#[inline(never)]
+fn flush_deferred_library_drift(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    sd_library: &mut ReaderStore,
+    deferred: &mut DeferredBoot,
+) {
+    let needs_rescan = if deferred.catalog_stale {
+        true
+    } else if deferred.catalog_drift {
+        !crate::sd_session::with_root(epd, sd_cs, |root| {
+            crate::library_sd::catalog_matches_card(root)
+        })
+        .unwrap_or(true)
+    } else {
+        false
+    };
+    deferred.catalog_drift = false;
+    deferred.catalog_stale = false;
+    if needs_rescan {
+        crate::library_sd::scan_books(epd, sd_cs, sd_library);
+        send_library_event(&LibraryEvent::Scanned {
+            count: sd_library.catalog_count_u16(),
+        });
+    }
+}
+
+#[inline(never)]
+fn flush_deferred_fonts(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    font_bitmaps: &mut crate::custom_font::BitmapCache,
+    deferred: &mut DeferredBoot,
+) {
+    deferred.fonts = false;
+    reader_cache::load_custom_font_manifest(epd, sd_cs, sd_library);
+    font_metrics.clear();
+    font_bitmaps.clear();
+    send_library_event(&LibraryEvent::CustomFont {
+        count: sd_library.custom_font_count(),
+    });
+}
+
+#[inline(never)]
+fn flush_deferred_wifi(epd: &mut Epd, sd_cs: &mut Output<'static>, deferred: &mut DeferredBoot) {
+    deferred.wifi = false;
+    emit_saved_wifi(reader_cache::load_wifi_credentials(epd, sd_cs));
 }
 
 fn sleep_request_from_saved_state(
@@ -1849,21 +2321,34 @@ fn sleep_request_from_saved_state(
     library: &mut ReaderStore,
     pending_progress: Option<AppStateRecord>,
 ) -> Option<RenderRequest> {
-    let record = match pending_progress {
-        Some(record) => record,
-        None => reader_cache::load_app_state(epd, sd_cs)?,
-    };
-    let hint = ReaderSource::from_book_id(record.book_id).sd_index();
-    let index = crate::library_sd::find_index_by_identity(
-        epd,
-        sd_cs,
-        record.source_hash,
-        record.source_size,
-        hint,
-    )?;
-    crate::library_sd::load_active_entry(epd, sd_cs, library, usize::from(index));
-    reader_cache::load_chapter_title(epd, sd_cs, usize::from(index), record.chapter, library);
-    let page_count = restored_page_count(epd, sd_cs, usize::from(index), library, record.screen);
+    let (record, index, page_count) = crate::sd_session::with_root(epd, sd_cs, |root| {
+        let record = match pending_progress {
+            Some(record) => record,
+            None => crate::reader_cache_files::read_state_file(root)?,
+        };
+        let hint = ReaderSource::from_book_id(record.book_id).sd_index();
+        let index = crate::library_sd::catalog_file::find_in_catalog(
+            root,
+            record.source_hash,
+            record.source_size,
+            hint,
+        )?;
+        crate::library_sd::load_active_entry_from_root(root, library, usize::from(index));
+        reader_cache::load_chapter_title_from_root(
+            root,
+            usize::from(index),
+            record.chapter,
+            library,
+        );
+        let page_count = if record.screen >= crate::reader_store::PROVISIONAL_PAGE_FLOOR {
+            0
+        } else {
+            reader_cache::restore_book_page_count_from_root(root, usize::from(index), library)
+        };
+        Some((record, index, page_count))
+    })
+    .ok()
+    .flatten()?;
     Some(RenderRequest {
         kind: RenderKind::Page,
         view: AppView::Home,

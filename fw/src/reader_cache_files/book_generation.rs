@@ -16,10 +16,68 @@ fn checksum_step(hash: u32, bytes: &[u8]) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct Candidate {
-    generation: u32,
-    body_len: u32,
-    checksum: u32,
+pub(super) struct Candidate {
+    pub(super) generation: u32,
+    pub(super) body_len: u32,
+    pub(super) checksum: u32,
+}
+
+/// Streaming reader over a generation file that accumulates the body FNV-1a
+/// checksum inline so [`super::load_v2_book_index`] reads and verifies a
+/// winning generation in one pass instead of two.
+pub(super) struct HashReader<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    file: &'a File<'f, D, T, ND, NF, NV>,
+    hash: u32,
+    bytes_read: u32,
+}
+
+impl<'a, 'f, D, T, const ND: usize, const NF: usize, const NV: usize>
+    HashReader<'a, 'f, D, T, ND, NF, NV>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    pub(super) fn new(file: &'a File<'f, D, T, ND, NF, NV>) -> Self {
+        Self {
+            file,
+            hash: 0x811c_9dc5,
+            bytes_read: 0,
+        }
+    }
+
+    pub(super) fn read_exact(&mut self, buf: &mut [u8]) -> Result<bool, ()> {
+        if !read_record(self.file, buf)? {
+            return Ok(false);
+        }
+        self.hash = checksum_step(self.hash, buf);
+        self.bytes_read = self.bytes_read.saturating_add(buf.len() as u32);
+        Ok(true)
+    }
+
+    /// Hash any unread tail of `expected.body_len` and compare the final
+    /// checksum against `expected.checksum`. Returns `Ok(true)` when the
+    /// complete body matches, `Ok(false)` on corruption/truncation, and
+    /// `Err(())` on a device I/O error.
+    pub(super) fn finish_and_verify(&mut self, expected: Candidate) -> Result<bool, ()> {
+        if self.bytes_read > expected.body_len {
+            return Ok(false);
+        }
+        let mut remaining = (expected.body_len - self.bytes_read) as usize;
+        let mut buf = [0u8; 512];
+        while remaining > 0 {
+            let take = remaining.min(buf.len());
+            if !self.read_exact(&mut buf[..take])? {
+                return Ok(false);
+            }
+            remaining -= take;
+        }
+        let computed = checksum_step(self.hash, &expected.generation.to_le_bytes());
+        Ok(computed == expected.checksum)
+    }
 }
 
 // End-of-file is an invalid record; a device failure is an uncertain record
@@ -61,16 +119,8 @@ where
     if body_len < BOOK_V2_HEADER_BYTES as u32 || body_len > 65536 {
         return Ok(None);
     }
-    file.seek_from_start(body_len).map_err(|_| ())?;
-    let mut footer = [0; FOOTER];
-    if !read_record(&file, &mut footer)? {
-        return Ok(None);
-    }
-    if &footer[..4] != MAGIC || u32::from_le_bytes(footer[8..12].try_into().unwrap()) != body_len {
-        return Ok(None);
-    }
-    let generation = u32::from_le_bytes(footer[4..8].try_into().unwrap());
-    file.seek_from_start(0).map_err(|_| ())?;
+    // Read the header at offset 0 first, then seek forward to the footer so
+    // probing never triggers a backward FAT chain walk.
     let mut header = [0; BOOK_V2_HEADER_BYTES];
     if !read_record(&file, &mut header)? {
         return Ok(None);
@@ -87,6 +137,15 @@ where
     {
         return Ok(None);
     }
+    file.seek_from_start(body_len).map_err(|_| ())?;
+    let mut footer = [0; FOOTER];
+    if !read_record(&file, &mut footer)? {
+        return Ok(None);
+    }
+    if &footer[..4] != MAGIC || u32::from_le_bytes(footer[8..12].try_into().unwrap()) != body_len {
+        return Ok(None);
+    }
+    let generation = u32::from_le_bytes(footer[4..8].try_into().unwrap());
     Ok(Some(Candidate {
         generation,
         body_len,
@@ -127,6 +186,28 @@ where
     Some(candidate.generation)
 }
 
+/// Probe both generation commit records and return present candidates ordered
+/// newest-first without reading their bodies.
+pub(super) fn ordered_candidates<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    dir: &Directory<'_, D, T, ND, NF, NV>,
+) -> Result<[Option<(usize, Candidate)>; 2], ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let candidates = [candidate(dir, NAMES[0])?, candidate(dir, NAMES[1])?];
+    let newest = match candidates {
+        [None, None] => return Ok([None, None]),
+        [Some(_), None] => 0,
+        [None, Some(_)] => 1,
+        [Some(a), Some(b)] => usize::from(generation_is_newer(b.generation, a.generation)),
+    };
+    Ok([
+        candidates[newest].map(|c| (newest, c)),
+        candidates[1 - newest].map(|c| (1 - newest, c)),
+    ])
+}
+
 /// Read both small commit records, then verify only the newest candidate.
 /// A corrupt body permits fallback; an I/O failure leaves selection uncertain
 /// and must abort any operation that might retire or truncate a generation.
@@ -138,18 +219,9 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let candidates = [candidate(dir, NAMES[0])?, candidate(dir, NAMES[1])?];
-    let newest = match candidates {
-        [None, None] => return Ok(None),
-        [Some(_), None] => 0,
-        [None, Some(_)] => 1,
-        [Some(a), Some(b)] => usize::from(generation_is_newer(b.generation, a.generation)),
-    };
-    for slot in [newest, 1 - newest] {
-        if let Some(candidate) = candidates[slot] {
-            if !verify || candidate_matches(dir, NAMES[slot], candidate)? {
-                return Ok(Some((slot, candidate.generation)));
-            }
+    for (slot, candidate) in ordered_candidates(dir)?.into_iter().flatten() {
+        if !verify || candidate_matches(dir, NAMES[slot], candidate)? {
+            return Ok(Some((slot, candidate.generation)));
         }
     }
     Ok(None)

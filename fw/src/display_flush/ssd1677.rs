@@ -5,7 +5,7 @@ use display::epd::{
     CMD_DISPLAY_UPDATE_CTRL1, CMD_DISPLAY_UPDATE_CTRL2, CMD_MASTER_ACTIVATION,
     CMD_SET_RAM_X_COUNTER, CMD_SET_RAM_X_RANGE, CMD_SET_RAM_Y_COUNTER, CMD_SET_RAM_Y_RANGE,
     CMD_WRITE_RAM_BW, CMD_WRITE_RAM_RED, CMD_WRITE_TEMPERATURE, FAST_CLEAN_TEMPERATURE,
-    INIT_SEQUENCE, UPDATE_SEQUENCE_LOAD_TEMP,
+    INIT_SEQUENCE, UPDATE_SEQUENCE_LOAD_TEMP, WAKE_INIT_SEQUENCE,
 };
 use display::epd::{
     quick_turn_frames, quick_turn_lut, CMD_GATE_VOLTAGE, CMD_SOURCE_VOLTAGE, CMD_WRITE_LUT,
@@ -16,7 +16,17 @@ use display::{Rect, BAND_BYTES, BAND_ROWS, HEIGHT};
 use embassy_time::Instant;
 
 pub(crate) async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
-    for op in INIT_SEQUENCE {
+    run_init_sequence(epd, INIT_SEQUENCE).await
+}
+
+/// Faster wake re-init: skips `AUTO_WRITE_{BW,RED}_RAM` clears because the
+/// first paint after wake unconditionally streams full BW and RED planes.
+pub(crate) async fn init_panel_wake(epd: &mut Epd) -> Result<(), PanelError> {
+    run_init_sequence(epd, WAKE_INIT_SEQUENCE).await
+}
+
+async fn run_init_sequence(epd: &mut Epd, sequence: &[SpiOp]) -> Result<(), PanelError> {
+    for op in sequence {
         match *op {
             SpiOp::Reset => epd.reset().await,
             SpiOp::WaitBusy => epd.wait_ready().await?,

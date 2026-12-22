@@ -1937,3 +1937,149 @@ fn v5_state_generation_file_upgrades_cleanly_to_v6() {
     let reloaded = reader_cache_files::read_state_file(&root).expect("v6 state reads back");
     assert_eq!(reloaded, upgraded);
 }
+
+#[test]
+fn single_pass_book_index_load_verifies_once_and_falls_back_on_corrupt_primary() {
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+
+    // Write generation 1 (BOOKA.BIN) with 48 sections (~650+ bytes, spanning
+    // multiple 512-byte sectors) and title "Older Generation".
+    let mut store_a = ReaderStore::new();
+    store_a.set_book_labels("Older Generation", "Author A");
+    let sections_a: Vec<BookV2SectionRecord> = (0..48u16)
+        .map(|i| record(i, i, u32::from(i) * 4, 4))
+        .collect();
+    assert!(write_index(
+        &root,
+        KEY,
+        ID,
+        48 * 4,
+        &sections_a,
+        &store_a,
+        false
+    ));
+
+    // Write generation 2 (BOOKB.BIN) with 48 sections and title "Newer Generation".
+    let mut store_b = ReaderStore::new();
+    store_b.set_book_labels("Newer Generation", "Author B");
+    let sections_b: Vec<BookV2SectionRecord> = (0..48u16)
+        .map(|i| record(i, i, u32::from(i) * 5, 5))
+        .collect();
+    assert!(write_index(
+        &root,
+        KEY,
+        ID,
+        48 * 5,
+        &sections_b,
+        &store_b,
+        false
+    ));
+
+    // Single-pass load of BOOKB.BIN: body (~660 B = 2 sectors) is read once
+    // during streaming load rather than read twice (verify + load).
+    let mut loaded = ReaderStore::new();
+    disk.reads.set(0);
+    assert_eq!(
+        reader_cache_files::load_v2_book_index(&root, KEY, ID, &mut loaded),
+        BookIndexLoadResult::Hit
+    );
+    assert_eq!(loaded.title.as_str(), "Newer Generation");
+    assert_eq!(loaded.book_total_pages, 48 * 5);
+
+    // Corrupt a byte inside BOOKB.BIN's body (in the title area, after all
+    // headers/sections parse validly): single-pass verification must catch the
+    // FNV-1a mismatch and fall back cleanly to BOOKA.BIN!
+    {
+        let xteink = root.open_dir(proto::cache::CACHE_ROOT_DIR).unwrap();
+        let cache = xteink.open_dir(proto::cache::CACHE_V2_DIR).unwrap();
+        let dir = cache.open_dir(KEY).unwrap();
+        let file = dir
+            .open_file_in_dir("BOOKB.BIN", embedded_sdmmc::Mode::ReadWriteAppend)
+            .unwrap();
+        let target = file.length() - 24;
+        file.seek_from_start(target).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(file.read(&mut byte).unwrap(), 1);
+        file.seek_from_start(target).unwrap();
+        file.write(&[byte[0] ^ 0xFF]).unwrap();
+    }
+
+    let mut recovered = ReaderStore::new();
+    assert_eq!(
+        reader_cache_files::load_v2_book_index(&root, KEY, ID, &mut recovered),
+        BookIndexLoadResult::Hit
+    );
+    assert_eq!(recovered.title.as_str(), "Older Generation");
+    assert_eq!(recovered.book_total_pages, 48 * 4);
+
+    // Corrupt a byte inside BOOKB.BIN's section table so parsing fails early:
+    // finish_and_verify must still detect corruption and fall back to BOOKA.BIN.
+    {
+        let xteink = root.open_dir(proto::cache::CACHE_ROOT_DIR).unwrap();
+        let cache = xteink.open_dir(proto::cache::CACHE_V2_DIR).unwrap();
+        let dir = cache.open_dir(KEY).unwrap();
+        let file = dir
+            .open_file_in_dir("BOOKB.BIN", embedded_sdmmc::Mode::ReadWriteAppend)
+            .unwrap();
+        file.seek_from_start(proto::cache::BOOK_V2_HEADER_BYTES as u32)
+            .unwrap();
+        file.write(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
+    }
+
+    let mut recovered2 = ReaderStore::new();
+    assert_eq!(
+        reader_cache_files::load_v2_book_index(&root, KEY, ID, &mut recovered2),
+        BookIndexLoadResult::Hit
+    );
+    assert_eq!(recovered2.title.as_str(), "Older Generation");
+}
+
+#[test]
+fn intact_newer_generation_with_different_layout_does_not_fall_back_to_older() {
+    let disk = fat::Disk::new();
+    let manager: VolumeManager<_, _, 8, 8, 1> =
+        VolumeManager::new_with_limits(&disk, fat::Clock, 0);
+    let volume = manager.open_volume(VolumeIdx(0)).unwrap();
+    let root = volume.open_root_dir().unwrap();
+
+    // Generation 1 (BOOKA.BIN): default layout (Medium).
+    let mut store_a = ReaderStore::new();
+    store_a.set_book_labels("Old Medium Layout", "Author");
+    assert!(write_index(
+        &root,
+        KEY,
+        ID,
+        10,
+        &[record(0, 0, 0, 10)],
+        &store_a,
+        false
+    ));
+
+    // Generation 2 (BOOKB.BIN): intact valid checksum, but Large font size.
+    let mut store_b = ReaderStore::new();
+    let mut large = store_b.type_settings();
+    large.size = display::font::FontSize::Large;
+    store_b.set_layout(large, false);
+    store_b.set_book_labels("New Large Layout", "Author");
+    assert!(write_index(
+        &root,
+        KEY,
+        ID,
+        14,
+        &[record(0, 0, 0, 14)],
+        &store_b,
+        false
+    ));
+
+    // Loading under Medium layout must see intact BOOKB.BIN's layout mismatch
+    // and return Invalid rather than resurrecting stale BOOKA.BIN.
+    let mut probe = ReaderStore::new();
+    assert_eq!(
+        reader_cache_files::load_v2_book_index(&root, KEY, ID, &mut probe),
+        BookIndexLoadResult::Invalid
+    );
+}

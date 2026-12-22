@@ -274,4 +274,26 @@ mod tests {
         panel.deep_sleep().unwrap();
         assert!(panel.write_framebuffer_bw(&Framebuffer::new()).is_err());
     }
+
+    #[test]
+    fn wake_init_sequence_omits_auto_ram_clears_and_accepts_fast_clean() {
+        let mut panel = PanelModel::new();
+        for op in display::epd::WAKE_INIT_SEQUENCE {
+            match *op {
+                SpiOp::Reset => panel.reset(),
+                SpiOp::WaitBusy => panel.wait_busy(),
+                SpiOp::Command { cmd, data } => {
+                    assert_ne!(cmd, display::epd::CMD_AUTO_WRITE_BW_RAM);
+                    assert_ne!(cmd, display::epd::CMD_AUTO_WRITE_RED_RAM);
+                    panel.command(cmd, data).unwrap();
+                }
+            }
+        }
+        panel.initialized = true;
+        let fb = Framebuffer::new();
+        panel
+            .flush(&fb, &fb, RefreshMode::FastClean, false)
+            .unwrap();
+        assert_eq!(panel.last_refresh(), Some(RefreshMode::FastClean));
+    }
 }

@@ -279,6 +279,98 @@ pub enum Mode {
     ReadWriteCreateOrAppend,
 }
 
+/// Number of FAT cluster seek checkpoints kept per open file.
+///
+/// Stored as a stride (in clusters) plus fixed-interval `ClusterId`s (4 bytes
+/// each, 68 bytes total per open file) so backward and random seeks jump from
+/// the nearest visited checkpoint instead of walking the FAT chain from
+/// cluster 0.
+pub(crate) const SEEK_CHECKPOINTS: usize = 16;
+
+/// Compact per-open-file FAT cluster checkpoint table.
+#[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
+#[derive(Debug, Clone)]
+pub(crate) struct SeekCheckpoints {
+    /// Distance between consecutive checkpoint slots in clusters (`0` until
+    /// initialized on the first forward cluster walk).
+    stride: u32,
+    /// `entries[slot]` records the cluster at `(slot + 1) * stride` clusters
+    /// from the start of the file, or `ClusterId(0)` when not yet visited.
+    entries: [ClusterId; SEEK_CHECKPOINTS],
+}
+
+impl SeekCheckpoints {
+    pub(crate) const fn new() -> Self {
+        Self {
+            stride: 0,
+            entries: [ClusterId(0); SEEK_CHECKPOINTS],
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.stride = 0;
+        self.entries = [ClusterId(0); SEEK_CHECKPOINTS];
+    }
+
+    pub(crate) fn ensure_stride(&mut self, file_size: u32, bytes_per_cluster: u32) {
+        if self.stride == 0 && bytes_per_cluster > 0 {
+            let total_clusters = file_size.div_ceil(bytes_per_cluster);
+            self.stride = (total_clusters / (SEEK_CHECKPOINTS as u32 + 1)).max(1);
+        }
+    }
+
+    pub(crate) fn record(&mut self, cluster_index: u32, cluster: ClusterId) {
+        if cluster_index == 0 || cluster.0 < crate::fat::RESERVED_ENTRIES || self.stride == 0 {
+            return;
+        }
+        while cluster_index > self.stride.saturating_mul(SEEK_CHECKPOINTS as u32)
+            && self.stride <= u32::MAX / 2
+        {
+            let half = SEEK_CHECKPOINTS / 2;
+            for i in 0..half {
+                self.entries[i] = self.entries[2 * i + 1];
+            }
+            for i in half..SEEK_CHECKPOINTS {
+                self.entries[i] = ClusterId(0);
+            }
+            self.stride *= 2;
+        }
+        if cluster_index % self.stride == 0 {
+            let slot = (cluster_index / self.stride - 1) as usize;
+            if slot < SEEK_CHECKPOINTS {
+                self.entries[slot] = cluster;
+            }
+        }
+    }
+
+    pub(crate) fn nearest_before(
+        &self,
+        desired_offset: u32,
+        bytes_per_cluster: u32,
+    ) -> Option<(u32, ClusterId)> {
+        if self.stride == 0 || bytes_per_cluster == 0 {
+            return None;
+        }
+        let desired_cluster = desired_offset / bytes_per_cluster;
+        if desired_cluster < self.stride {
+            return None;
+        }
+        let max_slot =
+            ((desired_cluster / self.stride) - 1).min((SEEK_CHECKPOINTS - 1) as u32) as usize;
+        for slot in (0..=max_slot).rev() {
+            let cluster = self.entries[slot];
+            if cluster.0 >= crate::fat::RESERVED_ENTRIES {
+                let offset =
+                    (slot as u64 + 1) * u64::from(self.stride) * u64::from(bytes_per_cluster);
+                if offset <= u64::from(desired_offset) {
+                    return Some((offset as u32, cluster));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Internal metadata about an open file
 #[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
 #[derive(Debug, Clone)]
@@ -292,6 +384,8 @@ pub(crate) struct FileInfo {
     /// This saves us walking from the very start of the FAT chain when we move
     /// forward through a file.
     pub(crate) current_cluster: (u32, ClusterId),
+    /// Visited FAT cluster checkpoints for fast backward/random seeks.
+    pub(crate) checkpoints: SeekCheckpoints,
     /// How far through the file we've read (in bytes).
     pub(crate) current_offset: u32,
     /// What mode the file was opened in

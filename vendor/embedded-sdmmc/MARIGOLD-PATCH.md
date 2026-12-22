@@ -115,6 +115,36 @@ in the middle of a block's payload leaves the card still waiting for data, so
 the Stop Tran cleanup is taken as block data: the card rejects that block on
 its CRC, and the next session's cold re-acquire brings it back in step.
 
+## 2-slot (FAT + Data) `BlockCache` and FAT cluster seek checkpoints
+
+Upstream `BlockCache` holds a single 512-byte sector, so every FAT chain lookup
+evicts the cached data or directory sector and every data read or write evicts
+the FAT sector. Reading or writing a file across clusters re-reads the same FAT
+sector on every cluster crossing, and multi-sector direct transfers through
+`block_device()` evicted the FAT sector too.
+
+`BlockCache` now keeps a second 512-byte slot dedicated to FAT table sectors
+(`read_fat`, `read_fat_mut`, `write_back_fat`, `write_back_fat_with_duplicate`),
+used by `FatVolume::next_cluster`, `update_fat`, and `find_next_free_cluster`.
+Data, directory, MBR, BPB, and FSInfo accesses remain on the primary slot. Both
+slots stay write-through coherent with each other, and `contiguous-file-read` /
+`contiguous-file-write` use internal `read_direct` / `write_direct` helpers that
+preserve an unrelated cached FAT sector across multi-sector data transfers.
+`block_device()` still invalidates both slots. Cost: +512 B transient stack
+inside `VolumeManager` during an SD session (0 B permanent static RAM).
+
+Upstream `find_data_on_disk` also resets backward seeks to cluster 0 and walks
+the singly-linked FAT chain linearly (`O(N)`). Each open `FileInfo` now carries
+a compact `SeekCheckpoints` table: a `u32` cluster stride plus 16 `ClusterId`
+entries (68 B per open file), indexing visited clusters at `(slot + 1) * stride`
+clusters from the start of the file. On initial cluster walks, `stride` is sized
+from the file length so checkpoints span the whole file; when a growing file
+exceeds `16 * stride` clusters, the table compacts in place by keeping every
+second entry and doubling `stride`. Both backward and random forward seeks jump
+in `O(1)` to the nearest visited checkpoint at or before the target offset
+before walking the remaining tail, cutting repeated FAT scans in large EPUBs
+(`ZipStream`), `IMAGES.BIN` binary searches, and `.FNT` glyph lookups.
+
 ## Verification
 
 Use your host triple (for example `aarch64-apple-darwin` on Apple silicon):
