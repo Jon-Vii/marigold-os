@@ -498,9 +498,8 @@ pub(crate) fn store_app_state(
     library: &ReaderStore,
     record: AppStateRecord,
 ) -> bool {
-    // The same session lands the global record and, for SD books, the
-    // per-book position beside that book's cache, so switching books
-    // never abandons the previous one's place.
+    // The same session lands the global record and the per-book position
+    // beside that book's cache.
     let book_key = app_core::ReaderSource::from_book_id(record.book_id)
         .sd_index()
         .and_then(|index| library.catalog_entry(index as usize))
@@ -517,10 +516,9 @@ pub(crate) fn store_app_state(
         } else {
             Ok(())
         };
-        state.and(position)
+        state.and(position).is_ok()
     })
-    .ok()
-    .is_some_and(|result| result.is_ok())
+    .unwrap_or(false)
 }
 
 /// The saved per-book position for a catalog entry, if any.

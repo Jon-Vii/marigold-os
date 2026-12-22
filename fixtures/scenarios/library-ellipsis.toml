@@ -1,0 +1,23 @@
+# Library in landscape with clean full-width titles (recent top-4 band followed
+# by a 20 px breathing gap and A-Z) and typographic ellipsis truncation on
+# overlong titles.
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+library = "Scanned"
+recent_count = 4
+titles = [
+  "Dune",
+  "The Collected Correspondence of an Unhurried Victorian Naturalist",
+  "The Time Machine",
+  "Project Hail Mary",
+  "A Christmas Carol",
+  "Frankenstein",
+]
+
+[expect]
+view = "Library"
+library_count = 6
+selection = 0

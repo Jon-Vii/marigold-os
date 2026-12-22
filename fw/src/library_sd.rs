@@ -10,8 +10,9 @@ use esp_hal::gpio::Output;
 
 pub(crate) use catalog_file::{
     catalog_matches_card, load_active_entry_from_root, load_catalog_and_resolve_from_root,
-    read_catalog_window_from_root, sweep_orphan_caches, update_catalog_title_from_root,
-    write_book_list_batch, write_catalog_streaming,
+    mark_catalog_stale_in, promote_catalog_entry_from_root, read_catalog_window_from_root,
+    sweep_orphan_caches, update_catalog_title_from_root, write_book_list_batch,
+    write_catalog_streaming,
 };
 
 #[inline(never)]
@@ -180,4 +181,36 @@ pub(crate) fn load_active_entry(
         load_active_entry_from_root(root, library, index)
     })
     .unwrap_or(false)
+}
+
+/// Promote the newly opened book at `index` to index 0 in `CATALOG.BIN` (most
+/// recently active), keeping `ReaderStore` indices aligned. Returns
+/// `Some(evicted_to)` when `index > 0` rotated into slot 0 (where `evicted_to`
+/// names the A-Z slot that received an evicted slot-3 book, if any), or `None`
+/// when `index` did not move.
+#[inline(never)]
+pub(crate) fn promote_book_on_open(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    library: &mut ReaderStore,
+    index: usize,
+) -> Option<Option<u16>> {
+    let entry = library.catalog_entry(index)?;
+    let source_identity = (entry.source_hash, entry.byte_size);
+    let title_override = if library.loaded_index == Some(index) && !library.title.is_empty() {
+        Some(library.title.as_str())
+    } else {
+        None
+    };
+    let (moved_to_zero, evicted_to) = sd_session::with_root(epd, sd_cs, |root| {
+        promote_catalog_entry_from_root(root, index, source_identity, title_override)
+    })
+    .ok()
+    .flatten()?;
+    if !moved_to_zero {
+        library.note_book_zero_opened();
+        return None;
+    }
+    library.remap_promoted_book(index, evicted_to.map(usize::from));
+    Some(evicted_to)
 }

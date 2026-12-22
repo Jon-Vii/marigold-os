@@ -543,6 +543,10 @@ impl CustomFontEntry {
 #[derive(Hash)]
 pub(crate) struct ReaderStore {
     pub(crate) status: LibraryScanStatus,
+    /// Number of active recent / newly-added books at the top of `CATALOG.BIN`
+    /// (`0..=app_core::RECENT_BOOK_CAP`). Fits in the padding byte beside
+    /// `status` so `ReaderStore` size is unchanged.
+    recent_count: u8,
     /// Full book count across CATALOG.BIN (the source of truth), independent of
     /// what is resident.
     total: u16,
@@ -666,6 +670,7 @@ impl ReaderStore {
     pub(crate) const fn new() -> Self {
         Self {
             status: LibraryScanStatus::NotScanned,
+            recent_count: 0,
             total: 0,
             window: [const { LibraryBookEntry::new() }; LIBRARY_WINDOW],
             window_start: 0,
@@ -1051,10 +1056,27 @@ impl ReaderStore {
 
     pub(crate) fn clear_catalog(&mut self) {
         self.total = 0;
+        self.recent_count = 0;
         self.window_start = 0;
         self.window_len = 0;
         self.active_index = None;
         self.current_index = None;
+    }
+
+    pub(crate) fn recent_count(&self) -> u8 {
+        self.recent_count
+    }
+
+    pub(crate) fn set_recent_count(&mut self, count: u8) {
+        self.recent_count = count.min(app_core::RECENT_BOOK_CAP as u8);
+    }
+
+    /// Record that catalog index 0 became active in place (without rotating
+    /// the catalog or invalidating the resident page-1 window).
+    pub(crate) fn note_book_zero_opened(&mut self) {
+        if self.recent_count == 0 && self.total > 0 {
+            self.recent_count = 1;
+        }
     }
 
     pub(crate) fn catalog_count(&self) -> usize {
@@ -1096,6 +1118,7 @@ impl ReaderStore {
         self.window_len = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_window_entry(
         &mut self,
         display_name: &str,
@@ -1144,6 +1167,32 @@ impl ReaderStore {
             label_override,
         );
         self.active_index = Some(index);
+    }
+
+    /// Keep in-RAM indices aligned after `CATALOG.BIN` promotes record `from`
+    /// to index 0 (optionally evicting slot `RECENT_BOOK_CAP - 1` into
+    /// `evicted_to`). Drops the cached list window so the next Library render
+    /// refills the freshly sorted order from disk.
+    pub(crate) fn remap_promoted_book(&mut self, from: usize, evicted_to: Option<usize>) {
+        let from_u16 = from as u16;
+        let evicted_u16 = evicted_to.map(|idx| idx as u16);
+        let remap = |idx: usize| -> usize {
+            usize::from(app_core::remap_promoted_index(
+                idx as u16,
+                from_u16,
+                evicted_u16,
+            ))
+        };
+        if let Some(active) = self.active_index {
+            self.active_index = Some(remap(active));
+        }
+        if let Some(loaded) = self.loaded_index {
+            self.loaded_index = Some(remap(loaded));
+        }
+        if let Some(current) = self.current_index {
+            self.current_index = Some(remap(current));
+        }
+        self.begin_window(0);
     }
 
     /// Copy the loaded book's title into the resident catalog entries for
@@ -2370,6 +2419,7 @@ impl ReaderStore {
 /// present it becomes the display label, so a book whose on-disk name can't
 /// carry a real title (an 8.3 upload name) still reads as its title. With no
 /// override the label falls back to the prettified file stem.
+#[allow(clippy::too_many_arguments)]
 fn fill_entry(
     entry: &mut LibraryBookEntry,
     display_name: &str,

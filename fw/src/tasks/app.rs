@@ -125,6 +125,17 @@ pub async fn run() {
             if library_event_allows_first_render(&event) {
                 wake_hold_until = None;
             }
+            if let crate::LibraryEvent::BookPromoted { from, evicted_to } = event {
+                opening_book =
+                    opening_book.map(|id| app_core::remap_promoted_book_id(id, from, evicted_to));
+                unresolved_position = unresolved_position
+                    .map(|id| app_core::remap_promoted_book_id(id, from, evicted_to));
+                pending_storage =
+                    pending_storage.map(|cmd| cmd.remap_promoted_book(from, evicted_to));
+                pending_progress =
+                    pending_progress.map(|cmd| cmd.remap_promoted_book(from, evicted_to));
+                next_page.remap_promoted_book(from, evicted_to);
+            }
             if let Some(book_id) = loaded_book_id(&event) {
                 if opening_book == Some(book_id) {
                     opening_book = None;
@@ -552,6 +563,9 @@ fn library_event_affects_view(state: &ReaderState, event: &crate::LibraryEvent) 
         crate::LibraryEvent::Scanned { count } => {
             state.view == AppView::Library && state.library_count != count
         }
+        crate::LibraryEvent::BookPromoted { .. } => {
+            matches!(state.view, AppView::Library | AppView::Home)
+        }
         crate::LibraryEvent::Loaded {
             book_id,
             pages: _,
@@ -701,6 +715,13 @@ impl NextPageOffer {
         self.shown = request.reading_page_key();
         self.offered = None;
         request
+    }
+
+    fn remap_promoted_book(&mut self, from: u16, evicted_to: Option<u16>) {
+        if let Some(shown) = &mut self.shown {
+            shown.book_id = app_core::remap_promoted_book_id(shown.book_id, from, evicted_to);
+        }
+        self.offered = None;
     }
 
     /// Offer the display task the render a Next press would send, once per

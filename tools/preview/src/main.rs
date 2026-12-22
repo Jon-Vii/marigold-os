@@ -1713,11 +1713,7 @@ fn write_shell_preview(
     selection: u16,
 ) -> std::io::Result<()> {
     let mut fb = Framebuffer::new();
-    let entries = [
-        "/books/Flowers for Algernon.epub",
-        "/books/The Time Machine.epub",
-        "/books/Unsong.epub",
-    ];
+    let entries = ["Flowers for Algernon", "The Time Machine", "Unsong"];
     let chapters = [
         UiTocItem {
             title: "The Time Machine",
@@ -1778,6 +1774,7 @@ fn write_shell_preview(
         library_entries: &entries,
         library_window_start: 0,
         library_total: entries.len() as u16,
+        library_recent_count: 0,
         firmware_status: ui::UiFirmwareStatus::Empty,
         firmware_entries: &[],
         firmware_total: 0,

@@ -17,6 +17,8 @@ pub struct UiRenderModel<'a> {
     /// Absolute catalog index of `library_entries[0]`; the resident window
     /// the firmware streamed in around the current selection.
     pub library_window_start: u16,
+    /// Active recent / newly-added count at the top of page 1 (`0..=4`).
+    pub library_recent_count: u8,
     pub firmware_entries: &'a [&'a str],
     pub chapters: &'a [UiTocItem<'a>],
     /// Absolute TOC index of `chapters[0]` and the full on-disk chapter
@@ -79,6 +81,7 @@ pub fn render_request(fb: &mut Framebuffer, request: RenderRequest, model: &UiRe
         library_entries: model.library_entries,
         library_window_start: model.library_window_start,
         library_total: request.library_count,
+        library_recent_count: model.library_recent_count,
         firmware_status: ui_firmware_status(request.firmware_status),
         firmware_entries: model.firmware_entries,
         firmware_total: request.firmware_count,
