@@ -816,6 +816,11 @@ fn sync_command_for_transition(previous: &ReaderState, next: &ReaderState) -> Op
     if previous.sync_status != SyncStatus::Starting && next.sync_status == SyncStatus::Starting {
         return Some(SyncCommand::Start);
     }
+    if previous.sync_status != SyncStatus::StartingHotspot
+        && next.sync_status == SyncStatus::StartingHotspot
+    {
+        return Some(SyncCommand::StartHotspot);
+    }
     if previous.view == AppView::Wireless && next.view != AppView::Wireless {
         let radio_ran = !matches!(
             previous.sync_status,

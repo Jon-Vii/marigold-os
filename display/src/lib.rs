@@ -18,12 +18,20 @@ pub mod render;
 pub const WIDTH: usize = 800;
 #[cfg(not(feature = "device-x3"))]
 pub const HEIGHT: usize = 480;
+#[cfg(not(feature = "device-x3"))]
+pub const DEVICE_NAME: &str = "X4";
+#[cfg(not(feature = "device-x3"))]
+pub const AP_SSID: &str = "XTEINK-X4";
 
 /// Xteink X3: 3.68" panel, UC8253 controller.
 #[cfg(feature = "device-x3")]
 pub const WIDTH: usize = 792;
 #[cfg(feature = "device-x3")]
 pub const HEIGHT: usize = 528;
+#[cfg(feature = "device-x3")]
+pub const DEVICE_NAME: &str = "X3";
+#[cfg(feature = "device-x3")]
+pub const AP_SSID: &str = "XTEINK-X3";
 
 pub const ROW_BYTES: usize = WIDTH / 8;
 pub const FB_BYTES: usize = ROW_BYTES * HEIGHT;

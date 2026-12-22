@@ -61,7 +61,7 @@ heapless          = "0.9.0"
 esp-println       = { version = "0.17.0", default-features = false, features = ["esp32c3", "jtag-serial", "colors", "critical-section"] }
 esp-radio         = { version = "1.0.0-beta.0", features = ["esp32c3", "wifi", "unstable"] }
 esp-alloc         = "0.10.0"
-embassy-net       = { version = "0.9.1", features = ["proto-ipv4", "tcp", "udp", "dns", "dhcpv4", "medium-ethernet"] }
+embassy-net       = { version = "0.9.1", features = ["proto-ipv4", "tcp", "udp", "dns", "dhcpv4", "multicast", "medium-ethernet"] }
 # Prints registers + backtrace over USB on a panic. `custom-halt` lets
 # fw::main decide what follows: a reset after the trace has drained (a
 # halted reader sits awake until the battery dies), or a halt in bench

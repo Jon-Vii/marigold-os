@@ -276,6 +276,7 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
         "Connecting" | "connecting" => Ok(SyncEvent::Connecting),
         "Connected" | "connected" => Ok(SyncEvent::Connected(step.ip.unwrap_or([192, 168, 1, 2]))),
         "PortalUp" | "portal-up" => Ok(SyncEvent::PortalUp),
+        "HotspotUp" | "hotspot-up" => Ok(SyncEvent::HotspotUp),
         "Serving" | "serving" => Ok(SyncEvent::Serving(step.ip.unwrap_or([192, 168, 0, 233]))),
         "NetworkSaved" | "network-saved" => Ok(SyncEvent::NetworkSaved(
             app_core::WifiSsid::new(step.ssid.as_deref().unwrap_or("HOME-WIFI"))
@@ -307,9 +308,11 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::Idle => "idle",
         SyncStatus::ForgetPending => "forget-pending",
         SyncStatus::Starting => "starting",
+        SyncStatus::StartingHotspot => "starting-hotspot",
         SyncStatus::Connecting => "connecting",
         SyncStatus::Connected(_) => "connected",
         SyncStatus::PortalUp => "portal-up",
+        SyncStatus::HotspotUp => "hotspot-up",
         SyncStatus::Serving(_) => "serving",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",

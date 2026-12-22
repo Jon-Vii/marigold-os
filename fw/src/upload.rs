@@ -1,20 +1,23 @@
-//! Browser-to-shelf book upload plumbing.
+//! Browser-to-shelf wireless transfer plumbing.
 //!
-//! The wifi task receives raw EPUB bytes over HTTP and streams them to
-//! the display task (the single SD owner) through a two-buffer
-//! ping-pong: chunks carry loaned 4 KB buffers one way, the buffers
-//! come back on the return channel once written. The display task holds
-//! one SD session for the whole upload phase and writes a visible `.epub`
-//! long filename backed by a collision-safe 8.3 FAT alias.
+//! The wifi task receives HTTP requests for books, custom font packs, and
+//! firmware images, and coordinates with the display task (the single SD owner)
+//! through a two-buffer 4 KB ping-pong. Listings (`/list`, `/fonts`,
+//! `/firmware`) stream back over `LIST_CHUNKS` using the same loaned 4 KB
+//! buffers so libraries of any size list completely and stay live after
+//! uploads and deletes.
 
 // riscv32imc has no CAS; portable-atomic provides it on single-core.
 use portable_atomic::AtomicBool;
 
 pub use proto::upload::{
-    upload_short_alias, wireless_epub_filename, UploadFilename, UploadShortName as UploadName,
+    upload_firmware_short_alias, upload_font_short_alias, upload_short_alias,
+    valid_book_short_name, valid_firmware_short_name, valid_font_short_name,
+    wireless_epub_filename, wireless_firmware_filename, wireless_font_filename, UploadFilename,
+    UploadShortName as UploadName,
 };
 
-/// True while a book body is streaming; the session-ending reset waits
+/// True while a file body is streaming; the session-ending reset waits
 /// for it so a done press cannot truncate a file mid-write.
 pub static UPLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -23,15 +26,59 @@ pub static UPLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// race where reset could otherwise beat the SD owner into the session.
 pub static UPLOAD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub struct UploadBegin {
-    pub name: UploadName,
-    /// True removes the named book instead of writing one.
-    pub delete: bool,
-    /// Whether the name lives in /BOOKS (uploads always do; deletions
-    /// follow the catalog's location flag).
-    pub in_books: bool,
-    /// Portable VFAT long filename for new uploads. Empty for deletions.
-    pub long_name: UploadFilename,
+/// Outcome reported from the SD upload session back to the HTTP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadStatus {
+    Ok,
+    AlreadyExists,
+    InvalidFormat,
+    NotFound,
+    StorageError,
+}
+
+/// Request sent from `wifi_task` to `sd_session::upload_session`.
+pub enum UploadBegin {
+    ListBooks,
+    ListFonts,
+    ListFirmware,
+    WriteBook {
+        name: UploadName,
+        long_name: UploadFilename,
+    },
+    DeleteBook {
+        name: UploadName,
+        in_books: bool,
+    },
+    WriteFont {
+        name: UploadName,
+        long_name: UploadFilename,
+        expected_len: usize,
+    },
+    DeleteFont {
+        name: UploadName,
+    },
+    WriteFirmware {
+        name: UploadName,
+        long_name: UploadFilename,
+        expected_len: usize,
+    },
+    DeleteFirmware {
+        name: UploadName,
+    },
+    SaveWifi(app_core::WifiCredentials),
+}
+
+impl UploadBegin {
+    pub fn expects_upload_chunks(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteBook { .. } | Self::WriteFont { .. } | Self::WriteFirmware { .. }
+        )
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::ListBooks | Self::ListFonts | Self::ListFirmware)
+    }
 }
 
 pub struct UploadChunk {
@@ -40,4 +87,13 @@ pub struct UploadChunk {
     pub len: usize,
     pub last: bool,
     pub abort: bool,
+}
+
+/// One streamed chunk of a `/list`, `/fonts`, or `/firmware` response returned
+/// from the SD session to `wifi_task`.
+pub struct ListChunk {
+    pub buffer: &'static mut [u8],
+    pub len: usize,
+    pub last: bool,
+    pub ok: bool,
 }

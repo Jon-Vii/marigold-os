@@ -801,9 +801,15 @@ where
     })
 }
 
-/// Stream the whole catalog into the browser shelf buffer as
-/// `flag|open_name|label` lines (B = /BOOKS, R = card root).
-pub(crate) fn write_catalog_listing_from_root<
+/// Stream one batch of live book entries (`B|open_name|label\n` or
+/// `R|open_name|label\n`) from `/` and `/BOOKS` into `out`, skipping the first
+/// `skip` books. Returns `(bytes_written, emitted_count, has_more)`.
+///
+/// Walking the live directories rather than reading a pre-built snapshot keeps
+/// `/list` unbounded (no 4 KB truncation) and reflects newly uploaded or
+/// deleted books immediately on refresh.
+#[inline(never)]
+pub(crate) fn write_book_list_batch<
     D,
     T,
     const MAX_DIRS: usize,
@@ -811,59 +817,44 @@ pub(crate) fn write_catalog_listing_from_root<
     const MAX_VOLUMES: usize,
 >(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    skip: usize,
     out: &mut [u8],
-) -> Result<usize, ()>
+) -> Result<(usize, usize, bool), ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    with_catalog_file(root, |file, count| {
-        seek_to_record(file, 0)?;
-        let mut record = [0u8; CATALOG_RECORD_BYTES];
-        let mut at = 0usize;
-        for _ in 0..count as usize {
-            if read_exact_file(file, &mut record).is_err() {
-                break;
-            }
-            let decoded = decode_record(&record);
-            let mut label = String::<64>::new();
-            if !decoded.cached_title.is_empty() {
-                for ch in decoded.cached_title.chars() {
-                    let ch = match ch {
-                        '|' | '\r' | '\n' => ' ',
-                        other => other,
-                    };
-                    if label.push(ch).is_err() {
-                        break;
-                    }
-                }
-            } else {
-                derive_catalog_label(
-                    decoded.display_name.as_str(),
-                    decoded.open_name.as_str(),
-                    &mut label,
-                );
-            }
-            let open_name = decoded.open_name.as_bytes();
-            let line_len = 1 + 1 + open_name.len() + 1 + label.len() + 1;
-            if at + line_len > out.len() {
-                break;
-            }
-            out[at] = if decoded.in_books_dir { b'B' } else { b'R' };
-            at += 1;
-            out[at] = b'|';
-            at += 1;
-            out[at..at + open_name.len()].copy_from_slice(open_name);
-            at += open_name.len();
-            out[at] = b'|';
-            at += 1;
-            out[at..at + label.len()].copy_from_slice(label.as_bytes());
-            at += label.len();
-            out[at] = b'\n';
-            at += 1;
+    let mut at = 0usize;
+    let mut seen = 0usize;
+    let mut emitted = 0usize;
+    let mut has_more = false;
+    walk_epubs(root, &mut |display_path, open_name, in_books_dir, _| {
+        let index = seen;
+        seen += 1;
+        if index < skip {
+            return;
         }
-        Ok(at)
-    })
+        if has_more {
+            return;
+        }
+        let mut label = String::<64>::new();
+        derive_catalog_label(display_path, open_name, &mut label);
+        match proto::upload::format_book_list_line(
+            in_books_dir,
+            open_name,
+            label.as_str(),
+            &mut out[at..],
+        ) {
+            Some(written) => {
+                at += written;
+                emitted += 1;
+            }
+            None => {
+                has_more = true;
+            }
+        }
+    })?;
+    Ok((at, emitted, has_more))
 }
 
 fn open_or_make_dir<

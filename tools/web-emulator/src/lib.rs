@@ -278,6 +278,11 @@ impl WebEmulator {
             }
         }
 
+        if self.state.sync_status == SyncStatus::StartingHotspot
+            && previous.sync_status != SyncStatus::StartingHotspot
+        {
+            self.ops.push((now + 900.0, Op::Sync(SyncEvent::HotspotUp)));
+        }
         if self.state.sync_status == SyncStatus::Starting
             && previous.sync_status != SyncStatus::Starting
         {

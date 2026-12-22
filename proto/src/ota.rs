@@ -28,11 +28,11 @@ pub const IMAGE_MAGIC: u8 = 0xE9;
 /// image for another chip passes every other check but cannot run here.
 pub const ESP32C3_CHIP_ID: u16 = 0x0005;
 
-const HEADER_LEN: usize = 24;
+pub const HEADER_LEN: usize = 24;
 const SEG_HEADER_LEN: usize = 8;
 const CHECKSUM_SEED: u8 = 0xEF;
 const SHA_TRAILER_LEN: usize = 32;
-const MIN_IMAGE_LEN: usize = 64 * 1024;
+pub const MIN_IMAGE_LEN: usize = 64 * 1024;
 const STREAM_CHUNK: usize = 512;
 
 /// Source of image bytes, read strictly forward. `read_exact` must fill the
@@ -185,6 +185,27 @@ fn validate_partition(partition: AppPartition, flash_size: u32) -> Result<(), Pa
 
 fn partitions_overlap(a: AppPartition, b: AppPartition) -> bool {
     a.offset < b.offset + b.size && b.offset < a.offset + a.size
+}
+
+/// Fast streaming pre-check of the 24-byte ESP-IDF image header and total
+/// length before buffering/writing a full wireless firmware upload.
+pub fn validate_image_header(header: &[u8], image_len: usize) -> Result<(), ImageError> {
+    if image_len < MIN_IMAGE_LEN {
+        return Err(ImageError::TooSmall);
+    }
+    if header.len() < HEADER_LEN {
+        return Err(ImageError::Read);
+    }
+    if header[0] != IMAGE_MAGIC {
+        return Err(ImageError::BadMagic);
+    }
+    if u16::from_le_bytes([header[12], header[13]]) != ESP32C3_CHIP_ID {
+        return Err(ImageError::WrongChip);
+    }
+    if header[1] == 0 {
+        return Err(ImageError::BadSegments);
+    }
+    Ok(())
 }
 
 /// Validate a candidate ESP-IDF image end to end.
@@ -965,5 +986,44 @@ mod tests {
         assert_eq!(sw.target_sector, 1);
         assert_eq!(sw.entry.ota_seq, 5); // 4->(3)%2=1 no; 5->(4)%2=0 yes
         assert_eq!((sw.entry.ota_seq - 1) % 2, 0);
+    }
+
+    #[test]
+    fn header_precheck_validates_magic_chip_segments_and_min_size() {
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0] = IMAGE_MAGIC;
+        hdr[1] = 2;
+        hdr[12..14].copy_from_slice(&ESP32C3_CHIP_ID.to_le_bytes());
+
+        assert_eq!(validate_image_header(&hdr, MIN_IMAGE_LEN), Ok(()));
+        assert_eq!(
+            validate_image_header(&hdr, MIN_IMAGE_LEN - 1),
+            Err(ImageError::TooSmall)
+        );
+        assert_eq!(
+            validate_image_header(&hdr[..10], MIN_IMAGE_LEN),
+            Err(ImageError::Read)
+        );
+
+        let mut bad_magic = hdr;
+        bad_magic[0] = 0x00;
+        assert_eq!(
+            validate_image_header(&bad_magic, MIN_IMAGE_LEN),
+            Err(ImageError::BadMagic)
+        );
+
+        let mut wrong_chip = hdr;
+        wrong_chip[12..14].copy_from_slice(&0x0009u16.to_le_bytes()); // ESP32-S3
+        assert_eq!(
+            validate_image_header(&wrong_chip, MIN_IMAGE_LEN),
+            Err(ImageError::WrongChip)
+        );
+
+        let mut zero_seg = hdr;
+        zero_seg[1] = 0;
+        assert_eq!(
+            validate_image_header(&zero_seg, MIN_IMAGE_LEN),
+            Err(ImageError::BadSegments)
+        );
     }
 }

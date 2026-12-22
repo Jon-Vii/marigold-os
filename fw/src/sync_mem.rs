@@ -51,9 +51,6 @@ pub struct SyncLoan {
     /// Credentials from /XTEINK/WIFI.BIN; `None` sends the wifi task into
     /// the onboarding portal unless the build carries compile-time ones.
     pub wifi: Option<app_core::WifiCredentials>,
-    /// Bytes of catalog listing written into `http_b` by the display task
-    /// (`flag|open_name|label` lines) for the shelf page to serve.
-    pub catalog_len: usize,
 }
 
 struct PrevFbSlot(UnsafeCell<MaybeUninit<display::fb::Framebuffer>>);

@@ -216,7 +216,6 @@ pub(crate) fn dismantle_scratch(
             http_a: core::slice::from_raw_parts_mut(container_ptr, READER_CONTAINER_SCRATCH),
             http_b: core::slice::from_raw_parts_mut(tail_ptr, READER_TAIL_SCRATCH),
             wifi: None,
-            catalog_len: 0,
         }
     }
 }

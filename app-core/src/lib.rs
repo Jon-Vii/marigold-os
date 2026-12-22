@@ -792,11 +792,17 @@ pub enum SyncStatus {
     ForgetPending,
     /// Confirm was pressed: the app shell must emit `SyncCommand::Start`.
     Starting,
+    /// Direct-hotspot transfer was requested: the app shell must emit
+    /// `SyncCommand::StartHotspot`.
+    StartingHotspot,
     Connecting,
     /// Joined and DHCP-configured with this IPv4 address.
     Connected([u8; 4]),
     /// The onboarding hotspot is up; the screen shows the join QR.
     PortalUp,
+    /// The direct-transfer hotspot is up at 192.168.4.1 serving the shelf
+    /// without needing an external Wi-Fi router.
+    HotspotUp,
     /// Connected and the book server answers at this address until the
     /// session ends.
     Serving([u8; 4]),
@@ -825,6 +831,7 @@ pub enum SyncEvent {
     Connecting,
     Connected([u8; 4]),
     PortalUp,
+    HotspotUp,
     Serving([u8; 4]),
     CredentialsSaved(WifiSsid),
     Failed(SyncError),
@@ -836,6 +843,7 @@ pub enum SyncEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncCommand {
     Start,
+    StartHotspot,
     Exit,
 }
 
@@ -1145,7 +1153,7 @@ impl ReaderState {
                     next.wifi_ssid_len = 0;
                     next.sync_status = SyncStatus::NotConfigured;
                 }
-                SyncStatus::CredentialsSaved | SyncStatus::Serving(_) => {
+                SyncStatus::CredentialsSaved | SyncStatus::Serving(_) | SyncStatus::HotspotUp => {
                     next.view = AppView::Home;
                     next.selection = 0;
                     next.sync_status = next.wireless_entry_status();
@@ -1176,7 +1184,16 @@ impl ReaderState {
                     next.sync_status = SyncStatus::ForgetPending;
                 }
             }
-            (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {}
+            (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {
+                // Direct hotspot transfer (travel / no-router mode) is offered
+                // whenever the radio has not started yet.
+                if matches!(
+                    self.sync_status,
+                    SyncStatus::NotConfigured | SyncStatus::Idle
+                ) {
+                    next.sync_status = SyncStatus::StartingHotspot;
+                }
+            }
             (AppView::Settings, Some(Button::Next | Button::PageNext)) => {
                 next.selection = wrap_next(self.selection, SETTINGS_ITEMS as u16);
             }
@@ -1516,6 +1533,7 @@ impl ReaderState {
             SyncEvent::Connecting => SyncStatus::Connecting,
             SyncEvent::Connected(ip) => SyncStatus::Connected(ip),
             SyncEvent::PortalUp => SyncStatus::PortalUp,
+            SyncEvent::HotspotUp => SyncStatus::HotspotUp,
             SyncEvent::Serving(ip) => SyncStatus::Serving(ip),
             SyncEvent::CredentialsSaved(ssid) => {
                 self.wifi_ssid = ssid.bytes;
@@ -2135,6 +2153,44 @@ mod tests {
         let state = press(state, Button::Back);
         assert_eq!(state.view, AppView::Home);
         assert_eq!(state.sync_status, SyncStatus::Idle);
+    }
+
+    #[test]
+    fn direct_hotspot_starts_from_idle_and_not_configured_and_done_exits() {
+        // With a saved network (traveling away from home Wi-Fi):
+        let state = press(with_saved_network(ReaderState::boot()), Button::Previous);
+        assert_eq!(state.sync_status, SyncStatus::Idle);
+        let state = press(state, Button::Next);
+        assert_eq!(state.sync_status, SyncStatus::StartingHotspot);
+        let state = state.apply_sync_event(SyncEvent::HotspotUp);
+        assert_eq!(state.sync_status, SyncStatus::HotspotUp);
+        // Confirm ("done") exits to Home and preserves the saved network.
+        let done = press(state, Button::Confirm);
+        assert_eq!(done.view, AppView::Home);
+        assert_eq!(done.sync_status, SyncStatus::Idle);
+        assert!(done.wifi_network_saved());
+
+        // Without any saved network:
+        let state = press(ReaderState::boot(), Button::Previous);
+        assert_eq!(state.sync_status, SyncStatus::NotConfigured);
+        let state = press(state, Button::Next);
+        assert_eq!(state.sync_status, SyncStatus::StartingHotspot);
+        let state = state.apply_sync_event(SyncEvent::HotspotUp);
+        assert_eq!(state.sync_status, SyncStatus::HotspotUp);
+        let back = press(state, Button::Back);
+        assert_eq!(back.view, AppView::Home);
+        assert_eq!(back.sync_status, SyncStatus::NotConfigured);
+
+        // Next is ignored while ForgetPending or already in-flight.
+        let pending = press(
+            press(with_saved_network(ReaderState::boot()), Button::Previous),
+            Button::Previous,
+        );
+        assert_eq!(pending.sync_status, SyncStatus::ForgetPending);
+        assert_eq!(
+            press(pending, Button::Next).sync_status,
+            SyncStatus::ForgetPending
+        );
     }
 
     #[test]
