@@ -13,7 +13,8 @@ Settings looks the same as before.
 
 ### Option A: Browser Font Studio (zero install)
 
-1. Open the MarigoldOS website and scroll to **Custom Font Studio**.
+1. Open the [Custom Font Studio](https://jon-vii.github.io/marigold-os/fonts.html)
+   (also linked as **Font studio** in the header of the MarigoldOS website).
 2. Drop your `.ttf` or `.otf` files (Regular is required; Italic, Bold, and
    Bold Italic are optional). Everything runs locally in WebAssembly; your
    font files never leave your browser.
