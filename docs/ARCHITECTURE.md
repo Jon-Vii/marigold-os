@@ -165,13 +165,19 @@ An earlier version also exchanged the position with a kosync server at this
 point. That shipped unused and was removed, so the session now only serves
 books.
 
-Once joined, the wifi task serves a shelf page at the device's LAN address.
-The Wireless screen's `Serving` status shows the URL, with Confirm as the done
-key. The page lists the catalog, shows real upload progress, and can remove
-individual books. Routes: `GET /` serves the page, `GET /list` returns the
-catalog snapshot shipped with the loan, `POST /upload?name=` streams raw EPUB
-bytes, and `POST /delete?name=` removes a book (card-root entries carry
-`root=1`; uploads always land in /BOOKS).
+Once joined, the wifi task serves a shelf page at `http://marigold.local` (via
+a sans-IO RFC 6762 mDNS responder in `proto::mdns` on UDP 5353) alongside the
+device's LAN IP. The Wireless screen's `Serving` status renders a runtime QR
+code (`proto::qr`, zero-heap) for the shelf URL in both landscape and portrait,
+with Confirm as the done key. The shelf streams live directory listings without
+a fixed snapshot buffer and supports books, custom fonts, and firmware images.
+Routes: `GET /` serves the page, `GET /list`, `GET /fonts`, and `GET /firmware`
+stream live listings in batches, `POST /upload?name=` streams raw EPUB bytes
+into `/BOOKS`, `POST /delete?name=` removes a book (`root=1` for card-root
+entries), `POST /font?name=` / `POST /font-delete?name=` manage validated
+`/XTEINK/FONTS/*.FNT` packs (`proto::font_pack`), and `POST /firmware?name=`
+stages header- and SHA-256-validated OTA `.BIN` images (`proto::ota`) in the
+card root for *Settings → Firmware update*.
 
 Upload bytes reach the display task, which is still the single SD owner,
 through `fw::upload`'s two-buffer ping-pong. 4 KB chunks carry loaned buffers
@@ -182,9 +188,11 @@ a deterministic, collision-safe `.EPU` short alias. An existing long name is
 rejected without opening or truncating the original, and an alias collision
 probes another alias instead of overwriting an unrelated file. Legacy
 short-only `.EPU` uploads and their `/XTEINK/LABELS` sidecars are still
-readable. Power/idle sleep and the done press abort an active writer, reclaim
-the incomplete file's FAT chain, and close the SD session before sleeping or
-resetting. New books show up on the boot rescan.
+readable. Book uploads and deletes mark `/XTEINK/CATALOG.BIN` stale in place
+rather than deleting it, so existing books' recency survives the boot rescan
+and newly uploaded books float into the top-4 band. Power/idle sleep and the
+done press abort an active writer, reclaim the incomplete file's FAT chain, and
+close the SD session before sleeping or resetting.
 
 Station credentials come from alternating `/XTEINK/WIFIA.BIN`/`WIFIB.BIN`
 generations, written by the onboarding portal described below (a legacy
@@ -192,23 +200,22 @@ generations, written by the onboarding portal described below (a legacy
 values (`XTEINK_WIFI_SSID`/`XTEINK_WIFI_PASS`). At boot the display task reads
 the saved credentials once and reports the saved network's name as
 `SyncEvent::NetworkSaved`. The Wireless screen uses that to show which network
-is saved and to offer connect/forget honestly, instead of guessing from build
-flags. Forget takes two presses: the browse key arms it, then Confirm deletes
-both generations and any legacy `WIFI.BIN` via
+is saved and to offer connect/hotspot/forget honestly, instead of guessing from
+build flags. Forget takes two presses: the browse key arms it, then Confirm
+deletes both generations and any legacy `WIFI.BIN` via
 `StorageCommand::ForgetWifiCredentials`. It is only reachable while the radio
-is untouched, and it drops the screen back to the set-up offer. That is the
-recovery path for a wrong password or a changed router, which used to mean
-editing the card on a computer.
+is untouched, and it drops the screen back to the set-up offer.
 
-With no credentials anywhere, starting a session raises the onboarding portal
-instead. The portal is an open `XTEINK-X4` hotspot at 192.168.4.1 with a
-captive DHCP server, a DNS catch-all, and a credential form on port 80. Every
-name resolves to the portal, which makes phones raise their sign-in sheet
-unprompted. The Wireless screen shows a join QR baked in at build time
-(`tools/generate_qr.py`). Submitted credentials travel to the display task as a
-`StoreWifiCredentials` Copy message and land on the card, and the next session
-joins as a station. `proto::captive` holds the sans-IO DHCP/DNS/HTTP codecs
-under host tests; the wifi task only owns sockets.
+Two AP modes share the same open hotspot SSID (`XTEINK-X4` / `XTEINK-X3`) at
+`192.168.4.1`, with a runtime join QR rendered by `proto::qr` and sans-IO
+DHCP/DNS/HTTP codecs in `proto::captive`:
+- **Onboarding portal** (when no credentials are saved): captive DNS resolves
+  every name to the credential form on port 80 so phones raise their sign-in
+  sheet unprompted; submitted credentials land on the card as a
+  `StoreWifiCredentials` Copy message and the next session joins as a station.
+- **AP-Direct hotspot** (*Wireless → hotspot*): serves the full shelf HTTP +
+  mDNS responder directly over the reader's own hotspot with no router and
+  without disturbing saved Wi-Fi credentials.
 
 ## Waits, sleep and storage
 
@@ -990,24 +997,31 @@ row bytes, and time spent opening, reading and blitting.
 ### Catalog and cache files
 
 Cache paths use FAT 8.3-safe names because `embedded-sdmmc` works on short file
-names in the firmware path. The library list is a windowed catalog snapshot at
-`/XTEINK/CATALOG.BIN` (v4: `X4CT` magic, u16 book count, 92-byte records).
-Firmware streams it `LIBRARY_WINDOW` (16) entries at a time instead of holding
-the whole list in RAM, so library size is bounded by the card, and only window
-crossings re-read it. The open book sits in a separate `active_entry`, so the
+names in the firmware path. The vendored `embedded-sdmmc` carries a 2-slot
+(FAT + Data) `BlockCache` and per-file FAT cluster seek checkpoints so backward
+seeks in large EPUBs, `IMAGES.BIN`, and custom `.FNT` packs avoid O(N) cluster
+walks.
+
+The library list is a windowed catalog snapshot at `/XTEINK/CATALOG.BIN` (v7:
+`X4CT` magic, u16 book count, stale flag, card fingerprint, `max_open_seq`, and
+160-byte records storing resolved display titles and `last_opened_seq`).
+Firmware streams it `LIBRARY_WINDOW` (16) entries at a time with zero per-book
+cache or label probing during scrolling, so library size is bounded by the card
+rather than RAM. The open book sits in a separate `active_entry`, so the
 reading path never depends on where the list is scrolled.
 
-On boot/refresh, firmware first loads a window from the cached snapshot, then
-refreshes `/BOOKS` and card-root discovery in a storage command, streaming the
-fresh catalog out in batches without ever holding it whole. Entries are
-labeled with the book's real title from its cached index, falling back to the
-stored original-filename label for uploaded 8.3-named books, then to the
-prettified file stem. This advisory title lookup tries a source-matching
-legacy `BOOK.BIN` first, to avoid probing absent generation files for every
-old catalog entry. Page totals and section loading keep generation selection.
-Each fresh catalog write also sweeps `CACHE2` and reclaims caches whose stored
-source identity no longer matches any catalogued book. It deletes the data
-files and the emptied directories and leaves the global state record alone.
+On a card scan, firmware sorts the catalog using a bounded-stack external 2-way
+merge sort and commits `CATALOG.BIN` last so an interrupted scan never clobbers
+prior recency: up to 4 recently opened or newly added books sit at indices
+`0..4`, followed by the rest in case-insensitive A–Z order by resolved display
+label. Opening a book promotes it atomically to index 0 (evicting any 5th
+recent book back into its A–Z slot and remapping `app-core`, `ReaderStore`, and
+`ProgressJournal` via `LibraryEvent::BookPromoted`). Deep-sleep wakes into
+Reading consolidate SD access into a single session before first paint and use
+`WAKE_INIT_SEQUENCE` (omitting redundant SSD1677 `AUTO_WRITE` RAM clears before
+`FastClean`), deferring Wi-Fi/font/catalog checks until after first paint
+settles. Each fresh catalog write also sweeps `CACHE2` and reclaims caches
+whose stored source identity no longer matches any catalogued book.
 
 Files renders the current snapshot immediately. Until a snapshot or scan
 result arrives it shows “reading the card…”. It shows “the library is
@@ -1038,10 +1052,9 @@ Each book index holds a `BookV2Header`, one `BookV2SectionRecord` per section
 (spine, start page, page count, partial), TOC records, and title/author/TOC
 text. The header also records the optional next-spine cursor, whether the TOC
 was generated from content, and the text-start spine (in two formerly reserved
-bytes, so older indexes read as "unknown"). `BOOKA.BIN` and `BOOKB.BIN` add a
-generation/checksum footer that is written last. Loading verifies the newest
-committed body and can fall back to the older valid generation or the legacy
-index.
+bytes, so older indexes read as "unknown"). `BOOKA.BIN` and `BOOKB.BIN` add a generation/checksum footer that is written
+last and verified inline during a single streaming read, falling back to the
+older valid generation or the legacy index on mismatch.
 
 Section IDs use two banks, 0–1023 and 1024–2047 (files `S000.BIN` to
 `S2047.BIN`). A fresh build or spacing reflow uses the opposite bank. Before
@@ -1174,24 +1187,28 @@ cargo run --manifest-path tools/emulator/Cargo.toml --target aarch64-apple-darwi
 ## Web emulator
 
 `tools/web-emulator` compiles the shared crates (`app-core`, `ui`, `display`,
-`proto`) to `wasm32-unknown-unknown` behind a small raw C ABI (no
-wasm-bindgen). `web/index.html` is a single self-contained page. It hosts the
-framebuffer on a canvas inside a device mockup, feeds key presses and a
-monotonic clock in, and simulates e-ink refresh behavior: fast updates redraw
-with ghosting only, fast-clean flickers once, and full runs inversion passes.
-Reading progress persists in localStorage through the same
-`PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses.
+`proto`) to `wasm32-unknown-unknown` for both X4 (`web/x4_web_emulator.wasm`)
+and X3 (`--features device-x3`, `web/x3_web_emulator.wasm`) behind a small raw
+C ABI (no wasm-bindgen). `web/index.html` is a single self-contained page. It
+hosts the framebuffer on a canvas inside a switchable X4/X3 device mockup,
+feeds key presses and a monotonic clock in, and simulates e-ink refresh
+behavior: fast updates redraw with ghosting only, fast-clean flickers once, and
+full runs inversion passes. Reading progress persists in localStorage through
+the same `PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses.
 
 Anything the shared crates render tracks firmware changes automatically. The
-firmware shell (`fw/`) isn't compiled, so the wasm crate carries small
-stand-ins for it:
+firmware shell (`fw/`) isn't compiled, so the wasm crate carries stand-ins plus
+browser-side companion tools:
 
-- a fake SD layer: eight public-domain books (`SHELF` in
-  `tools/web-emulator/src/books.rs`), parsed from
-  `tools/web-emulator/books/*.txt` (regenerated by `books/convert.py`) into
-  `BlockRecord`s and paginated with the real `ui::reading` walk
-- a scripted Wi-Fi session: a join ending at `SyncEvent::Serving`, or the
-  onboarding portal when no network is saved
+- a virtual SD shelf: eight public-domain books (`SHELF` in
+  `tools/web-emulator/src/books.rs`), plus a drag-and-drop real EPUB loader
+  (`tools/web-emulator/src/epub_loader.rs`) supporting ZIP/OPF/CSS/TOC and
+  Atkinson-dithered inline images, paginated with the real `ui::reading` walk
+- a browser Font Studio (`tools/web-emulator/src/font_studio.rs`) compiling
+  uploaded `.TTF`/`.OTF` families into bit-exact MarigoldOS `.FNT` packs with
+  live preview on the emulator and one-click download
+- a scripted Wi-Fi session: a join ending at `SyncEvent::Serving`, AP-Direct
+  `HotspotUp`, or the onboarding portal when no network is saved
 - SD reading-screen composition using the shared `ui::reading` page body,
   page-in-chapter counter, and loading bookplate. The wasm crate supplies its
   own book metadata and storage readiness, and holds the bookplate until the
@@ -1202,6 +1219,8 @@ Build and deploy:
 ```sh
 cargo build --manifest-path tools/web-emulator/Cargo.toml --target wasm32-unknown-unknown --release
 cp tools/web-emulator/target/wasm32-unknown-unknown/release/x4_web_emulator.wasm web/
+cargo build --manifest-path tools/web-emulator/Cargo.toml --target wasm32-unknown-unknown --release --features device-x3
+cp tools/web-emulator/target/wasm32-unknown-unknown/release/x4_web_emulator.wasm web/x3_web_emulator.wasm
 python3 -m http.server -d web   # local check
 ```
 
@@ -1219,9 +1238,12 @@ artifact so the ESP web flasher can fetch same-origin firmware. The built
 Each e-reader surface is explicit app state:
 
 - `Home`: current book title page plus Continue, Library, Wireless, and Settings.
-- `Library`: selects a book or opens settings.
+- `Library`: paged book list (12 portrait / 7 landscape rows at 46 px leading)
+  with a top-4 recent/newly-added band above a 16 px breathing gap and A–Z
+  below.
 - `Reading`: owns the active book/page position.
-- `Chapters`: selects a chapter within the current book.
+- `Chapters`: paged table of contents (15 portrait / 9 landscape rows) for the
+  current book.
 - `Wireless`: the wireless session's connect/forget, onboarding, and shelf
   status screen.
 - `Settings`: scrollable list cycling typeface (including up to 8 SD `.FNT`
