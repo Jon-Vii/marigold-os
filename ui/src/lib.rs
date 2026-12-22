@@ -128,6 +128,10 @@ pub struct UiShell<'a> {
     /// Total book count across the whole catalog, independent of the resident
     /// window — drives the "x of N" footer and the scroll math.
     pub library_total: u16,
+    /// Number of active recent / newly-added books at the top of page 1
+    /// (`0..=RECENT_BOOK_CAP`). When `0 < library_recent_count < library_total`,
+    /// page 1 inserts a quiet breathing gap between the recent band and A-Z.
+    pub library_recent_count: u8,
     pub firmware_status: UiFirmwareStatus,
     pub firmware_entries: &'a [&'a str],
     pub firmware_total: u16,

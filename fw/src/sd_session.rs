@@ -647,7 +647,7 @@ fn invalidate_catalog_snapshot<
         return;
     }
     if let Ok(xteink) = root.open_dir(proto::cache::CACHE_ROOT_DIR) {
-        let _ = remove_file_reclaiming_clusters(&xteink, "CATALOG.BIN");
+        crate::library_sd::mark_catalog_stale_in(&xteink);
         esp_println::println!("upload: catalog snapshot invalidated");
     }
     *catalog_dirty = true;

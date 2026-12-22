@@ -270,10 +270,6 @@ impl WebEmulator {
                     let delay = if warm { REOPEN_BOOK_MS } else { OPEN_BOOK_MS };
                     self.ops.push((now + delay, Op::FinishOpen { book_index }));
                 }
-                StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress(_) => {
-                    // The whole book is resident; progress persistence
-                    // is the page's job via the snapshot buffer.
-                }
                 _ => {}
             }
         }
@@ -528,12 +524,12 @@ impl WebEmulator {
             .sd_index()
             .unwrap_or(0);
         let (title, author) = book_meta_of(&self.epubs, book_index);
-        let mut titles: Vec<&str> = Vec::with_capacity(self.shelf_len());
-        for book in &SHELF {
-            titles.push(book.title);
+        let mut entries: Vec<&str> = Vec::with_capacity(self.shelf_len());
+        for book in SHELF {
+            entries.push(book.title);
         }
         for epub in &self.epubs {
-            titles.push(epub.title.as_str());
+            entries.push(epub.title.as_str());
         }
 
         let mut toc: Vec<UiTocItem<'_>> = Vec::new();
@@ -568,8 +564,9 @@ impl WebEmulator {
                 cover: None,
             },
             library_status: UiLibraryStatus::Ready,
-            library_entries: &titles,
+            library_entries: &entries,
             library_window_start: 0,
+            library_recent_count: 0,
             firmware_entries: &[],
             chapters: &toc,
             chapters_window_start: 0,
@@ -1964,5 +1961,18 @@ mod tests {
                 store.block_text(i)
             );
         }
+    }
+
+    #[test]
+    fn library_renders_clean_titles_across_open_and_return() {
+        let mut emu = WebEmulator::boot();
+        emu.input(Button::Confirm, 0.0);
+        emu.tick(OPEN_BOOK_MS + 10.0);
+        for step in 1..=5 {
+            emu.input(Button::Next, OPEN_BOOK_MS + 100.0 * step as f64);
+        }
+        emu.input(Button::Back, 2000.0);
+        emu.input(Button::Back, 2100.0);
+        assert_eq!(emu.state.view, AppView::Library);
     }
 }

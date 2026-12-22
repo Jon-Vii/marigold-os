@@ -29,6 +29,10 @@ struct Step {
     ip: Option<[u8; 4]>,
     error: Option<String>,
     ssid: Option<String>,
+    titles: Option<Vec<String>>,
+    recent_count: Option<u8>,
+    from: Option<u16>,
+    evicted_to: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -76,7 +80,27 @@ impl Scenario {
                 emu.input(parse_button(button)?);
             }
             if let Some(library) = &step.library {
-                emu.library_event(parse_library_event(library, step)?);
+                if matches!(library.as_str(), "Scanned" | "scanned")
+                    && (step.titles.is_some() || step.recent_count.is_some())
+                {
+                    let count = step
+                        .count
+                        .map(usize::from)
+                        .or_else(|| step.titles.as_ref().map(Vec::len))
+                        .unwrap_or(0);
+                    let entries = (0..count)
+                        .map(|i| {
+                            step.titles
+                                .as_ref()
+                                .and_then(|list| list.get(i))
+                                .cloned()
+                                .unwrap_or_else(|| format!("SD Book {}", i + 1))
+                        })
+                        .collect();
+                    emu.scanned_library_entries(entries, step.recent_count.unwrap_or(0));
+                } else {
+                    emu.library_event(parse_library_event(library, step)?);
+                }
             }
             if let Some(sync) = &step.sync {
                 emu.sync_event(parse_sync_event(sync, step)?);
@@ -334,6 +358,10 @@ fn parse_library_event(kind: &str, step: &Step) -> Result<LibraryEvent, String> 
     match kind {
         "Scanned" | "scanned" => Ok(LibraryEvent::Scanned {
             count: step.count.unwrap_or(0),
+        }),
+        "BookPromoted" | "book-promoted" | "book_promoted" => Ok(LibraryEvent::BookPromoted {
+            from: step.from.unwrap_or(0),
+            evicted_to: step.evicted_to,
         }),
         "Loaded" | "loaded" => Ok(LibraryEvent::Loaded {
             book_id: step.book_id.unwrap_or(2),

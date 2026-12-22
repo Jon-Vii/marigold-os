@@ -176,6 +176,10 @@ pub async fn run(
     // Give queued display/storage commands and the other executor tasks a turn
     // before appending the next spine during book preparation.
     let mut pending_reader: Option<StorageCommand> = None;
+    // Tracks the `request_id` of an in-flight `OpenBook` across multi-step
+    // cache builds so the book is promoted to index 0 once its first page is
+    // ready (never on a cancelled or failed open).
+    let mut pending_open_promote: Option<u32> = None;
     // A loading plate can have the same request as its eventual page. Keep
     // this bit separate so a RAM reply only skips a proven body-page redraw.
     let mut last_reader_render_ready = false;
@@ -307,6 +311,7 @@ pub async fn run(
                 crate::light_sleep::trace::command(request.view);
                 if pending_reader.is_some_and(|command| !pending_reader_matches(command, request)) {
                     pending_reader = None;
+                    pending_open_promote = None;
                 }
                 let content_context_changed = refresh_planner
                     .last_request()
@@ -530,6 +535,7 @@ pub async fn run(
             Either::First(DisplayCommand::StageNext { .. }) => {}
             Either::First(DisplayCommand::Sleep) => {
                 pending_reader = None;
+                pending_open_promote = None;
                 next_page.forget();
                 let sleep_start = Instant::now();
                 esp_println::println!(
@@ -717,6 +723,7 @@ pub async fn run(
                     &mut progress,
                     &mut state_restored,
                     &mut pending_reader,
+                    &mut pending_open_promote,
                     &mut deferred_boot,
                 );
                 crate::stack_probe::report("storage");
@@ -1150,6 +1157,7 @@ fn handle_storage_command(
     progress: &mut ProgressJournal,
     state_restored: &mut bool,
     pending_reader: &mut Option<StorageCommand>,
+    pending_open_promote: &mut Option<u32>,
     deferred_boot: &mut DeferredBoot,
 ) {
     let is_open_book = matches!(command, StorageCommand::OpenBook { .. });
@@ -1163,6 +1171,7 @@ fn handle_storage_command(
     match command {
         StorageCommand::LoanSyncMemory => {
             *pending_reader = None;
+            *pending_open_promote = None;
             // The session only ends in a reset, so any coalesced position
             // must reach the card before the scratch is dismantled. A failed
             // write must not withhold the loan: the wifi task waits on it,
@@ -1214,8 +1223,8 @@ fn handle_storage_command(
         }
         StorageCommand::OpenBook {
             request_id,
-            book_id,
-            index,
+            mut book_id,
+            mut index,
             chapter,
             target_pages,
             type_settings,
@@ -1224,8 +1233,8 @@ fn handle_storage_command(
         }
         | StorageCommand::ExtendSection {
             request_id,
-            book_id,
-            index,
+            mut book_id,
+            mut index,
             chapter,
             target_pages,
             type_settings,
@@ -1233,10 +1242,16 @@ fn handle_storage_command(
             portrait,
         } => {
             *pending_reader = None;
+            if is_open_book {
+                *pending_open_promote = Some(request_id);
+            }
             let storage_start = Instant::now();
             // A press from here on abandons a wait for the page's images.
             let presses = BUTTON_PRESSES.load(Ordering::Relaxed);
             if request_id != LATEST_READER_REQUEST_ID.load(Ordering::Relaxed) {
+                if *pending_open_promote == Some(request_id) {
+                    *pending_open_promote = None;
+                }
                 esp_println::println!(
                     "storage: stale open skipped request={} latest={} book_id={} index={}",
                     request_id,
@@ -1350,6 +1365,16 @@ fn handle_storage_command(
                     return;
                 }
                 sd_library.end_reader_request();
+                maybe_promote_on_open(
+                    epd,
+                    sd_cs,
+                    sd_library,
+                    progress,
+                    pending_open_promote,
+                    request_id,
+                    &mut book_id,
+                    &mut index,
+                );
                 esp_println::println!(
                     "storage: open hit in RAM request={} book_id={} page={}",
                     request_id,
@@ -1411,6 +1436,9 @@ fn handle_storage_command(
                 Preparation::Request,
             );
             if request_id != LATEST_READER_REQUEST_ID.load(Ordering::Relaxed) {
+                if *pending_open_promote == Some(request_id) {
+                    *pending_open_promote = None;
+                }
                 return;
             }
             if sd_library.reader_status() == BookLoadStatus::Loading {
@@ -1429,6 +1457,9 @@ fn handle_storage_command(
             // A finished load has spent any page pin it took; a later
             // request for the same page number means the new pagination.
             if sd_library.reader_status() == BookLoadStatus::Error {
+                if *pending_open_promote == Some(request_id) {
+                    *pending_open_promote = None;
+                }
                 sd_library.end_reader_request();
                 send_loaded_library_event(&LibraryEvent::ReaderLoadFailed {
                     request_id,
@@ -1458,6 +1489,16 @@ fn handle_storage_command(
                 *pending_reader = command.retry_at_page(resolved);
                 return;
             }
+            maybe_promote_on_open(
+                epd,
+                sd_cs,
+                sd_library,
+                progress,
+                pending_open_promote,
+                request_id,
+                &mut book_id,
+                &mut index,
+            );
             send_loaded_library_event(&LibraryEvent::PrefixLoaded {
                 request_id,
                 book_id,
@@ -2515,6 +2556,12 @@ impl ProgressJournal {
         self.due_at.get_or_insert_with(Instant::now);
     }
 
+    fn remap_promoted_book(&mut self, from: u16, evicted_to: Option<u16>) {
+        if let Some(record) = &mut self.pending {
+            record.book_id = app_core::remap_promoted_book_id(record.book_id, from, evicted_to);
+        }
+    }
+
     #[inline(never)]
     fn stage(
         &mut self,
@@ -2603,5 +2650,38 @@ impl ProgressJournal {
             Instant::now().as_millis(),
         );
         stored
+    }
+}
+
+/// Promote a newly opened book to index 0 in `CATALOG.BIN` once its first page
+/// is ready, remapping `book_id`/`index` and notifying the app reducer before
+/// `PrefixLoaded` goes out.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn maybe_promote_on_open(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    sd_library: &mut ReaderStore,
+    progress: &mut ProgressJournal,
+    pending_open_promote: &mut Option<u32>,
+    request_id: u32,
+    book_id: &mut u32,
+    index: &mut u16,
+) {
+    if *pending_open_promote != Some(request_id) {
+        return;
+    }
+    *pending_open_promote = None;
+    let old_index = *index;
+    if let Some(evicted_to) =
+        crate::library_sd::promote_book_on_open(epd, sd_cs, sd_library, usize::from(old_index))
+    {
+        *index = 0;
+        *book_id = ReaderSource::sd(0).book_id();
+        progress.remap_promoted_book(old_index, evicted_to);
+        send_loaded_library_event(&LibraryEvent::BookPromoted {
+            from: old_index,
+            evicted_to,
+        });
     }
 }

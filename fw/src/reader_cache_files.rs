@@ -382,9 +382,25 @@ where
     let xteink = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let cache = xteink.open_dir(CACHE_V2_DIR).ok()?;
     let book = cache.open_dir(key).ok()?;
+    read_position_in(&book)
+}
+
+pub(crate) fn read_position_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    book: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> Option<(u16, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let mut bytes = [0u8; POSITION_BYTES];
     if let Some(len) = read_two_generation(
-        &book,
+        book,
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &mut bytes,
@@ -1360,29 +1376,54 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    let (title_ok, _) = read_cached_book_meta_in(cache, key, source_identity, out, false);
+    title_ok
+}
+
+/// Read a cached book's title and, optionally (`check_position`), whether it
+/// has a saved `POSA/B` reading position while `CACHE2/<key>` is already open
+/// (used when upgrading from v6 or rebuilding after an external `CATALOG.BIN`
+/// deletion).
+pub(crate) fn read_cached_book_meta_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    cache: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    key: &str,
+    source_identity: (u32, u32),
+    out: &mut String<64>,
+    check_position: bool,
+) -> (bool, bool)
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let Ok(book_dir) = cache.open_dir(key) else {
-        return false;
+        return (false, false);
     };
+    let mut title_ok = false;
     // Labels are advisory EPUB metadata, independent of pagination. Most
     // catalog entries still have a legacy index: avoid probing both absent
     // generation files for every book at boot. Never use this ordering for
-    // page totals, section loading, or bank retirement.
+    // active-book pagination, section loading, or bank retirement.
     if let Ok(file) = book_dir.open_file_in_dir(CACHE_BOOK_FILE, Mode::ReadOnly) {
-        if read_book_title(&file, source_identity, out) {
-            return true;
-        }
+        title_ok = read_book_title(&file, source_identity, out);
     }
-    // The same source has the same EPUB title regardless of pagination.
-    // Reading a label needs only its matching header and text: selecting a
-    // generation would seek to both footers and walk their FAT chains.
-    for name in book_generation::NAMES {
-        if let Ok(file) = book_dir.open_file_in_dir(name, Mode::ReadOnly) {
-            if read_book_title(&file, source_identity, out) {
-                return true;
+    if !title_ok {
+        for name in book_generation::NAMES {
+            if let Ok(file) = book_dir.open_file_in_dir(name, Mode::ReadOnly) {
+                if read_book_title(&file, source_identity, out) {
+                    title_ok = true;
+                    break;
+                }
             }
         }
     }
-    false
+    let has_position = check_position && read_position_in(&book_dir).is_some();
+    (title_ok, has_position)
 }
 
 fn read_book_title<D, T, const ND: usize, const NF: usize, const NV: usize>(
@@ -1401,11 +1442,10 @@ where
     let Ok(header) = decode_book_v2_header(&header_bytes) else {
         return false;
     };
-    if header.source_hash != source_identity.0
-        || header.source_size != source_identity.1
-        || header.title_text_bytes == 0
-        || header.title_text_bytes as usize > 64
-    {
+    if header.source_hash != source_identity.0 || header.source_size != source_identity.1 {
+        return false;
+    }
+    if header.title_text_bytes == 0 || header.title_text_bytes as usize > 64 {
         return false;
     }
     // The same body order write_v2_book_index lays down and

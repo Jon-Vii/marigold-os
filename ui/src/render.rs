@@ -42,7 +42,10 @@ const HEADING_CX: i16 = 480;
 /// rather than the content column's value margin — the corner then reads the
 /// same in a menu as when reading. Panel-relative (the X4's historical 776).
 const FOOTER_RIGHT: i16 = WIDTH as i16 - 24;
-const ROW_STEP: i16 = 56;
+const ROW_STEP: i16 = 46;
+/// Extra vertical whitespace inserted on Library page 1 between the recent /
+/// newly-added band and the A-Z shelf (~1.36x row step with page-1 leading).
+const RECENT_GAP_PX: i16 = 16;
 const FIRST_ROW_Y: i16 = 118;
 /// Rows the Library list shows at once. Public so the firmware slides the
 /// resident catalog window over the visible range it must stream in. The
@@ -50,9 +53,9 @@ const FIRST_ROW_Y: i16 = 118;
 /// its bottom key rail than landscape does above its footer line.
 pub const fn library_visible_rows(portrait: bool) -> usize {
     if portrait {
-        10
+        12
     } else {
-        6
+        7
     }
 }
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
@@ -397,52 +400,71 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     // range. A miss (stale window mid-refill) leaves that row blank rather than
     // drawing the wrong book.
     let selected_index = (shell.selection as usize).min(total.saturating_sub(1));
+    let visible = library_visible_rows(layout.portrait);
     let start = library_scroll_start(selected_index, total, layout.portrait);
     let window_start = shell.library_window_start as usize;
+    let recent_break = (start == 0)
+        .then_some(usize::from(shell.library_recent_count))
+        .filter(|&rc| rc > 0 && rc < total && rc < visible);
+    // Trim row leading slightly on page 1 when the breathing gap is present so
+    // all 12 portrait / 7 landscape rows still land on the same bottom baseline
+    // as uniform A-Z pages (629 vs 624 portrait; 398 vs 394 landscape).
+    let row_step = if recent_break.is_some() {
+        if layout.portrait {
+            45
+        } else {
+            44
+        }
+    } else {
+        ROW_STEP
+    };
     let body = literata(FontStyle::Regular);
     let mut y = FIRST_ROW_Y;
-    for row in 0..library_visible_rows(layout.portrait) {
+    for row in 0..visible {
         let abs = start + row;
         if abs >= total {
             break;
+        }
+        if recent_break == Some(row) {
+            y += RECENT_GAP_PX;
         }
         let Some(entry) = abs
             .checked_sub(window_start)
             .and_then(|offset| shell.library_entries.get(offset))
         else {
-            y += ROW_STEP;
+            y += row_step;
             continue;
         };
         if abs == selected_index {
             selection_arrow(fb, layout, y);
         }
-        draw_text_truncated(
+        draw_text_ellipsis(
             fb,
             body,
             entry,
             layout.content_x,
             y,
-            layout.content_width() as usize,
+            layout.content_width().max(0) as u16,
             false,
         );
-        y += ROW_STEP;
+        y += row_step;
     }
 
     position_footer(fb, layout, selected_index + 1, total);
     finish_working_screen(fb, shell, layout);
 }
 
-/// Absolute catalog index of the first visible Library row that keeps
-/// `selection` on screen. Shared by the renderer and the firmware's window
-/// loader so both agree on which slice of the catalog is resident.
+/// Absolute catalog index of the first visible Library row on `selection`'s
+/// page (paged scrolling: rows stay stationary while the arrow steps within a
+/// page, and crossing the last row flips cleanly to the next page). Shared by
+/// the renderer and the firmware's window loader so both agree on which slice
+/// of the catalog is resident.
 pub fn library_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
     let rows = library_visible_rows(portrait);
-    let start = if selection >= rows {
-        selection + 1 - rows
-    } else {
-        0
-    };
-    start.min(total.saturating_sub(rows))
+    if rows == 0 || total == 0 {
+        return 0;
+    }
+    (selection.min(total - 1) / rows) * rows
 }
 
 // The contents page uses tight index rows — a real table of contents,
@@ -1330,6 +1352,27 @@ fn draw_text_truncated(
     draw_text(fb, font, text, x, y, white);
 }
 
+/// Draw `text` within `max_w` pixels, appending a typographic ellipsis (`…`)
+/// when it overflows. Returns the x coordinate after the drawn text.
+fn draw_text_ellipsis(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    text: &str,
+    x: i16,
+    y: i16,
+    max_w: u16,
+    white: bool,
+) -> i16 {
+    if measure_text(font, text) <= max_w {
+        return draw_text(fb, font, text, x, y, white);
+    }
+    const ELLIPSIS: &str = "\u{2026}";
+    let ellipsis_w = measure_text(font, ELLIPSIS);
+    let shown = fit_text(font, text, max_w.saturating_sub(ellipsis_w));
+    let end = draw_text(fb, font, shown, x, y, white);
+    draw_text(fb, font, ELLIPSIS, end, y, white)
+}
+
 /// Greedy two-line word wrap for the display-face title. Returns the
 /// title's two lines; the second is empty when one line fits. The
 /// second line is glyph-truncated if the remainder still overflows,
@@ -1668,6 +1711,7 @@ mod tests {
             library_entries: &[],
             library_window_start: 0,
             library_total: 0,
+            library_recent_count: 0,
             firmware_status: UiFirmwareStatus::Empty,
             firmware_entries: &[],
             firmware_total: 0,
@@ -1712,5 +1756,222 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn library_rows_render_clean_titles_and_truncate_overlong_titles_with_ellipsis() {
+        use crate::{UiBook, UiFirmwareStatus, UiLibraryStatus};
+        use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins};
+
+        let entries = [
+            "Dune",
+            "The Collected Correspondence of an Unhurried Victorian Naturalist on Mars",
+            "Walden",
+        ];
+
+        for (orientation, frame) in [
+            (UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape),
+            (UiOrientation::PortraitButtonsLeft, FbFrame::Portrait),
+        ] {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame);
+            let shell = UiShell {
+                view: UiView::Library,
+                orientation,
+                front_pages_left: false,
+                refresh_policy: UiRefreshPolicy::FastOnly,
+                font_size: FontSize::Medium,
+                line_spacing: LineSpacing::Normal,
+                font_weight: FontWeight::Normal,
+                font_family: FontFamily::Literata,
+                alignment: Alignment::Justified,
+                margins: Margins::Narrow,
+                custom_font_name: "",
+                selection: 0,
+                chapter: 0,
+                chapter_title: "",
+                page: 0,
+                page_count: 0,
+                battery_percent: 80,
+                active_book: UiBook {
+                    title: "Dune",
+                    author: "",
+                    progress_permille: 420,
+                    cover: None,
+                },
+                library_status: UiLibraryStatus::Ready,
+                library_entries: &entries,
+                library_window_start: 0,
+                library_total: entries.len() as u16,
+                library_recent_count: 0,
+                firmware_status: UiFirmwareStatus::Empty,
+                firmware_entries: &[],
+                firmware_total: 0,
+                chapters: &[],
+                chapters_window_start: 0,
+                chapters_total: 0,
+                sync_status: UiSyncStatus::Idle,
+                wifi_ssid: "",
+            };
+            render_shell(&mut fb, &shell);
+
+            let layout = shell_layout(&shell);
+            let count_ink = |fb: &Framebuffer, x0: i16, x1: i16, y0: i16, y1: i16| -> usize {
+                let mut ink = 0;
+                for y in y0.max(0) as usize..y1.max(0) as usize {
+                    for x in x0.max(0) as usize..x1.max(0) as usize {
+                        if !fb.pixel(x, y) {
+                            ink += 1;
+                        }
+                    }
+                }
+                ink
+            };
+
+            // Short row ("Dune") leaves the right half clean (no dots or % clutter).
+            let y0 = FIRST_ROW_Y;
+            assert_eq!(
+                count_ink(
+                    &fb,
+                    layout.content_right - 120,
+                    layout.content_right,
+                    y0 - 18,
+                    y0 + 4
+                ),
+                0,
+                "short library row must stay clean in {orientation:?}"
+            );
+
+            // Long row uses the full content width with ellipsis truncation and
+            // never overflows past `content_right`.
+            let y1 = FIRST_ROW_Y + ROW_STEP;
+            assert!(
+                count_ink(
+                    &fb,
+                    layout.content_right - 40,
+                    layout.content_right,
+                    y1 - 18,
+                    y1 + 4
+                ) > 0,
+                "long library row should extend into content column in {orientation:?}"
+            );
+            assert_eq!(
+                count_ink(
+                    &fb,
+                    layout.content_right + 2,
+                    fb.frame_width() as i16,
+                    y1 - 18,
+                    y1 + 4
+                ),
+                0,
+                "long library row must not overflow past content_right in {orientation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_scroll_start_uses_paged_scrolling() {
+        // Landscape: 7 rows per page.
+        assert_eq!(library_scroll_start(0, 16, false), 0);
+        assert_eq!(library_scroll_start(6, 16, false), 0);
+        assert_eq!(library_scroll_start(7, 16, false), 7);
+        assert_eq!(library_scroll_start(13, 16, false), 7);
+        assert_eq!(library_scroll_start(14, 16, false), 14);
+        assert_eq!(library_scroll_start(15, 16, false), 14);
+        // Portrait: 12 rows per page.
+        assert_eq!(library_scroll_start(0, 27, true), 0);
+        assert_eq!(library_scroll_start(11, 27, true), 0);
+        assert_eq!(library_scroll_start(12, 27, true), 12);
+        assert_eq!(library_scroll_start(23, 27, true), 12);
+        assert_eq!(library_scroll_start(24, 27, true), 24);
+        assert_eq!(library_scroll_start(99, 27, true), 24);
+        assert_eq!(library_scroll_start(0, 0, true), 0);
+    }
+
+    #[test]
+    fn library_page_one_inserts_breathing_gap_only_between_recent_and_az() {
+        use crate::UiBook;
+        use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins};
+
+        let entries = [
+            "Dune",
+            "Walden",
+            "A Christmas Carol",
+            "Frankenstein",
+            "Moby-Dick",
+            "Pride and Prejudice",
+        ];
+        let render = |recent_count: u8, orientation: UiOrientation, frame: FbFrame| {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame);
+            let shell = UiShell {
+                view: UiView::Library,
+                orientation,
+                front_pages_left: false,
+                refresh_policy: UiRefreshPolicy::FastOnly,
+                font_size: FontSize::Medium,
+                line_spacing: LineSpacing::Normal,
+                font_weight: FontWeight::Normal,
+                font_family: FontFamily::Literata,
+                alignment: Alignment::Justified,
+                margins: Margins::Narrow,
+                custom_font_name: "",
+                selection: 0,
+                chapter: 0,
+                chapter_title: "",
+                page: 0,
+                page_count: 0,
+                battery_percent: 80,
+                active_book: UiBook {
+                    title: "Dune",
+                    author: "",
+                    progress_permille: 420,
+                    cover: None,
+                },
+                library_status: UiLibraryStatus::Ready,
+                library_entries: &entries,
+                library_window_start: 0,
+                library_total: entries.len() as u16,
+                library_recent_count: recent_count,
+                firmware_status: UiFirmwareStatus::Empty,
+                firmware_entries: &[],
+                firmware_total: 0,
+                chapters: &[],
+                chapters_window_start: 0,
+                chapters_total: 0,
+                sync_status: UiSyncStatus::Idle,
+                wifi_ssid: "",
+            };
+            render_shell(&mut fb, &shell);
+            (fb, shell_layout(&shell))
+        };
+
+        // In landscape with recent_count = 2, row 2 ("A Christmas Carol") sits
+        // at 118 + 2*44 + 16 = 222, leaving a clean ink-free gap band above its
+        // cap height between row 1 (y = 162) and row 2 (y = 222).
+        let (fb_gap, layout) = render(2, UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape);
+        let (fb_plain, _) = render(0, UiOrientation::LandscapeButtonsBottom, FbFrame::Landscape);
+        // Row 2 with gap is shifted down vs plain (where row 2 is at 118 + 92 = 210).
+        let ink_at = |fb: &Framebuffer, y0: i16, y1: i16| -> usize {
+            let mut n = 0;
+            for y in y0 as usize..y1 as usize {
+                for x in layout.content_x as usize..layout.content_right as usize {
+                    if !fb.pixel(x, y) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            ink_at(&fb_gap, 170, 202),
+            0,
+            "breathing gap must stay blank"
+        );
+        assert!(ink_at(&fb_gap, 206, 226) > 0, "row 2 sits at y = 222");
+        assert!(
+            ink_at(&fb_plain, 194, 214) > 0,
+            "plain row 2 sits at y = 210"
+        );
     }
 }

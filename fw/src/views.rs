@@ -289,6 +289,7 @@ fn ui_model<'a>(
         library_status: ui_library_status(sd_library.status),
         library_entries: &library_entries[..library_count],
         library_window_start: window_start as u16,
+        library_recent_count: sd_library.recent_count(),
         firmware_entries: &firmware_entries[..firmware_count],
         chapters: &chapters[..chapter_count],
         chapters_window_start: chapters_window_start as u16,

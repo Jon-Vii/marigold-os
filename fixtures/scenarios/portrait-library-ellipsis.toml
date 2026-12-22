@@ -1,0 +1,57 @@
+# Library in portrait with clean full-width titles (recent top-4 band followed
+# by a 20 px breathing gap and A-Z) and typographic ellipsis truncation in the
+# narrower upright column.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Previous"
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+library = "Scanned"
+recent_count = 4
+titles = [
+  "Dune",
+  "The Collected Correspondence of an Unhurried Victorian Naturalist",
+  "The Time Machine",
+  "Project Hail Mary",
+  "A Christmas Carol",
+  "Frankenstein",
+]
+
+[[steps]]
+button = "Back"
+
+[expect]
+view = "Library"
+orientation = "portrait-left"
+library_count = 6
+selection = 0

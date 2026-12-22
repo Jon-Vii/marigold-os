@@ -226,6 +226,7 @@ pub struct Emulator {
     sleeping: bool,
     _sd_root: Option<PathBuf>,
     library_entries: Vec<String>,
+    library_recent_count: u8,
     firmware_entries: Vec<String>,
     last_storage: Option<StorageCommand>,
     sd_reader_status: EmulatedReaderStatus,
@@ -251,6 +252,7 @@ impl Emulator {
             sleeping: false,
             _sd_root: sd_root,
             library_entries: Vec::new(),
+            library_recent_count: 0,
             firmware_entries: Vec::new(),
             last_storage: None,
             sd_reader_status: EmulatedReaderStatus::Empty,
@@ -303,6 +305,29 @@ impl Emulator {
             self.library_entries.clear();
             self.library_entries
                 .extend((0..count).map(|index| format!("SD Book {}", index + 1)));
+            self.library_recent_count = 0;
+        }
+        if let LibraryEvent::BookPromoted { from, evicted_to } = event {
+            let from = from as usize;
+            let len = self.library_entries.len();
+            if from > 0 && from < len {
+                let mut reordered = vec![String::new(); len];
+                for (old_idx, entry) in self.library_entries.iter().enumerate() {
+                    let new_idx = usize::from(app_core::remap_promoted_index(
+                        old_idx as u16,
+                        from as u16,
+                        evicted_to,
+                    ));
+                    reordered[new_idx] = entry.clone();
+                }
+                self.library_entries = reordered;
+                if from >= usize::from(self.library_recent_count) {
+                    self.library_recent_count = self
+                        .library_recent_count
+                        .saturating_add(1)
+                        .min(app_core::RECENT_BOOK_CAP as u8);
+                }
+            }
         }
         if matches!(event, LibraryEvent::Loaded { .. }) {
             self.sd_reader_status = EmulatedReaderStatus::Ready;
@@ -313,6 +338,16 @@ impl Emulator {
                 .extend((0..count).map(|index| format!("firmware-{}.bin", index + 1)));
         }
         self.state = self.state.apply_library_event(self.ctx, event);
+        self.render(app_core::RenderKind::Page);
+    }
+
+    pub fn scanned_library_entries(&mut self, entries: Vec<String>, recent_count: u8) {
+        let count = entries.len().min(u16::MAX as usize) as u16;
+        self.library_entries = entries;
+        self.library_recent_count = recent_count.min(app_core::RECENT_BOOK_CAP as u8);
+        self.state = self
+            .state
+            .apply_library_event(self.ctx, LibraryEvent::Scanned { count });
         self.render(app_core::RenderKind::Page);
     }
 
@@ -381,6 +416,7 @@ impl Emulator {
                 &mut self.fb,
                 request,
                 &self.library_entries,
+                self.library_recent_count,
                 &self.firmware_entries,
             );
         }
@@ -402,6 +438,7 @@ impl Emulator {
             &mut self.fb,
             self.state.render_request(app_core::RenderKind::Page),
             &self.library_entries,
+            self.library_recent_count,
             &self.firmware_entries,
         );
         self.panel

@@ -1,9 +1,12 @@
 use crate::reader_store::{derive_catalog_label, source_hash, ReaderStore, LIBRARY_WINDOW};
+use core::cmp::Ordering;
 use embedded_sdmmc::{Directory, File, LfnBuffer, Mode, TimeSource};
 use heapless::String;
 
 pub(crate) const CATALOG_ROOT_DIR: &str = "XTEINK";
 pub(crate) const CATALOG_FILE: &str = "CATALOG.BIN";
+const CATALOG_TEMP_A: &str = "CATNEW.BIN";
+const CATALOG_TEMP_B: &str = "CATWRK.BIN";
 pub(crate) const CATALOG_MAGIC: &[u8; 4] = b"X4CT";
 /// v3 widened the on-disk book count from a single byte to a `u16` at
 /// `header[5..7]`, so the catalog (and the streamed Library list) is bounded by
@@ -14,20 +17,38 @@ pub(crate) const CATALOG_MAGIC: &[u8; 4] = b"X4CT";
 /// boot notices books added or removed with a computer and rescans. v6 stores
 /// the resolved display title at `record[92..156]` so Library windows and
 /// active entries read straight from `CATALOG.BIN` with zero per-book cache or
-/// label directory probing.
-pub(crate) const CATALOG_VERSION: u8 = 6;
-pub(crate) const CATALOG_HEADER_BYTES: usize = 12;
-pub(crate) const CATALOG_RECORD_BYTES: usize = 156;
+/// label directory probing. v7 adds recency order (`last_opened_seq: u32` at
+/// `record[156..160]`, `max_open_seq: u32` at `header[12..16]`), adds a stale
+/// flag at `header[7]` so wireless uploads and deletions force a rescan without
+/// discarding existing recency, keeps a capped top-4 recent band (most recently
+/// opened or newly added on rescan), and sorts the rest case-insensitive A-Z by
+/// display label.
+pub(crate) const CATALOG_VERSION: u8 = 7;
+pub(crate) const CATALOG_HEADER_BYTES: usize = 16;
+pub(crate) const CATALOG_RECORD_BYTES: usize = 160;
 pub(crate) const CATALOG_TITLE_OFFSET: usize = 92;
 pub(crate) const CATALOG_TITLE_BYTES: usize = 64;
+pub(crate) const CATALOG_SEQ_OFFSET: usize = 156;
+const CATALOG_FLAG_STALE: u8 = 0x01;
+const RECENT_BOOK_CAP: usize = app_core::RECENT_BOOK_CAP as usize;
+/// Temporary sort key assigned to books newly discovered during a rescan (when
+/// a prior non-empty v7 catalog exists) so they float ahead of existing books
+/// and break ties A-Z among themselves before `finalize_recent_band` assigns
+/// monotonic sequences to the top `RECENT_BOOK_CAP` entries.
+const NEW_BOOK_SEQ: u32 = u32::MAX;
+/// Headroom below `NEW_BOOK_SEQ` so stored monotonic sequences never collide
+/// with the rescan sentinel.
+const MAX_STORED_SEQ: u32 = u32::MAX - 16;
 
-/// Books staged in RAM per pass of the multi-pass scan write. embedded-sdmmc
-/// forbids writing to a file while a directory iteration holds its lock, so the
-/// catalog cannot be streamed out during the walk; instead each pass collects
-/// this many records into a stack batch, resolves any already-cached titles,
-/// and appends them after the walk returns. 24 * 156 = 3,744 B on stack (under
-/// the previous v5 batch size of 48 * 92 = 4,416 B).
+/// Books staged in RAM per pass of the multi-pass scan write / initial run
+/// sort. embedded-sdmmc forbids writing to a file while a directory iteration
+/// holds its lock, so each pass collects this many records into a stack batch,
+/// preserves existing recency, resolves cached titles, sorts the run in RAM,
+/// and appends it to `CATNEW.BIN`. 24 * 160 = 3,840 B on stack.
 const SCAN_BATCH: usize = 24;
+/// Records buffered per stream during external 2-way merge passes:
+/// 3 * 8 * 160 = 3,840 B on stack, bounded regardless of library size.
+const MERGE_CHUNK: usize = 8;
 
 /// One catalog record decoded into owned fields, so it outlives the file handle
 /// it was read through.
@@ -38,6 +59,8 @@ pub(crate) struct CatalogRecord {
     pub(crate) in_books_dir: bool,
     pub(crate) byte_size: u32,
     pub(crate) source_hash: u32,
+    #[allow(dead_code)]
+    pub(crate) last_opened_seq: u32,
 }
 
 impl CatalogRecord {
@@ -140,13 +163,48 @@ where
     Ok(())
 }
 
-/// Write CATALOG.BIN from the card without ever holding the whole library in
-/// RAM. embedded-sdmmc locks the volume across a directory walk, so records
-/// cannot be written mid-iteration; instead one walk counts the books (for the
-/// header), then each later walk stages the next `SCAN_BATCH` records into a
-/// stack buffer, resolves any cached EPUB title or legacy upload label once
-/// per book, and appends them once the walk has returned. Returns the book
-/// count actually written.
+/// Mark `XTEINK/CATALOG.BIN` stale so the next boot rescans the card, while
+/// keeping v7 records intact so existing books' recency (`last_opened_seq`)
+/// survives wireless uploads/deletes. Falls back to removing the file if it is
+/// not a valid v7 catalog.
+pub(crate) fn mark_catalog_stale_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    xteink: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let marked = (|| -> Option<()> {
+        let file = xteink
+            .open_file_in_dir(CATALOG_FILE, Mode::ReadWriteAppend)
+            .ok()?;
+        file.seek_from_start(0).ok()?;
+        let _ = validate_catalog_header_with_flags(&file, true)?;
+        file.seek_from_start(7).ok()?;
+        file.write(&[CATALOG_FLAG_STALE]).ok()?;
+        Some(())
+    })()
+    .is_some();
+    if !marked {
+        let _ = crate::sd_session::remove_file_reclaiming_clusters(xteink, CATALOG_FILE);
+    }
+    marked
+}
+
+/// Write `CATALOG.BIN` from the card without ever holding the whole library in
+/// RAM. Preserves recency (`last_opened_seq`) from any prior valid or stale v7
+/// `CATALOG.BIN` (falling back to `CACHE2` position files on upgrade/rebuild),
+/// floats newly added books into the top-4 recent band on rescans (`old_count >
+/// 0`), caps the recent band to `RECENT_BOOK_CAP`, sorts the rest
+/// case-insensitive A-Z via bounded-RAM external merge sort, and commits
+/// `CATALOG.BIN` last so an interrupted scan never destroys the previous
+/// catalog's metadata.
 pub(crate) fn write_catalog_streaming<
     D,
     T,
@@ -161,27 +219,308 @@ where
     T: TimeSource,
 {
     let xteink = open_or_make_dir(root, CATALOG_ROOT_DIR)?;
-    let file = xteink
-        .open_file_in_dir(CATALOG_FILE, Mode::ReadWriteCreateOrTruncate)
-        .map_err(|_| ())?;
 
     let mut fingerprint = LibraryFingerprint::new();
     walk_epubs(root, &mut |path, _, _, size| fingerprint.add(path, size))?;
     let counted = fingerprint.count;
     let count = counted.min(u16::MAX as usize) as u16;
-
-    let mut header = [0u8; CATALOG_HEADER_BYTES];
-    header[..4].copy_from_slice(CATALOG_MAGIC);
-    // Version zero is never accepted by readers; the valid version byte is
-    // the final commit after every record is durable.
-    header[4] = 0;
-    // Keep the header deliberately invalid while records are being written.
-    // For a non-empty partial file, count=0 cannot agree with its length.
-    // The real count is committed only after every directory pass succeeded.
-    header[5..7].copy_from_slice(&0u16.to_le_bytes());
-    file.write(&header).map_err(|_| ())?;
-
     let total = count as usize;
+
+    // Inspect any existing v7 catalog (valid or stale-marked) before writing
+    // temp files so recency and `max_open_seq` survive rescans and wireless
+    // uploads/deletes.
+    let (old_count, mut max_open_seq) = inspect_existing_catalog(&xteink).unwrap_or((0, 0));
+
+    if total == 0 {
+        commit_empty_catalog(&xteink, fingerprint.hash, max_open_seq)?;
+        cleanup_temp_catalogs(&xteink);
+        return Ok(0);
+    }
+
+    let active_state_identity = if old_count == 0 {
+        crate::reader_cache_files::read_state_file(root)
+            .filter(|rec| !(rec.source_hash == 0 && rec.source_size == 0))
+            .map(|rec| (rec.source_hash, rec.source_size))
+    } else {
+        None
+    };
+
+    if collect_sorted_runs(
+        root,
+        &xteink,
+        total,
+        old_count,
+        active_state_identity,
+        &mut max_open_seq,
+    )
+    .is_err()
+    {
+        cleanup_temp_catalogs(&xteink);
+        return Err(());
+    }
+
+    let mut src_name = CATALOG_TEMP_A;
+    let mut dst_name = CATALOG_TEMP_B;
+    if external_merge_runs(&xteink, &mut src_name, &mut dst_name, total).is_err() {
+        cleanup_temp_catalogs(&xteink);
+        return Err(());
+    }
+
+    match finalize_recent_band(&xteink, src_name, dst_name, total, &mut max_open_seq) {
+        Ok(FinalizeOutcome::Unchanged) => {}
+        Ok(FinalizeOutcome::UpdatedOnly) => {
+            core::mem::swap(&mut src_name, &mut dst_name);
+        }
+        Ok(FinalizeOutcome::NeedsResort) => {
+            core::mem::swap(&mut src_name, &mut dst_name);
+            if sort_temp_file_runs(&xteink, src_name, dst_name, total).is_err() {
+                cleanup_temp_catalogs(&xteink);
+                return Err(());
+            }
+            core::mem::swap(&mut src_name, &mut dst_name);
+            if external_merge_runs(&xteink, &mut src_name, &mut dst_name, total).is_err() {
+                cleanup_temp_catalogs(&xteink);
+                return Err(());
+            }
+        }
+        Err(()) => {
+            cleanup_temp_catalogs(&xteink);
+            return Err(());
+        }
+    }
+
+    let committed = commit_sorted_catalog(&xteink, src_name, count, fingerprint.hash, max_open_seq);
+    cleanup_temp_catalogs(&xteink);
+    committed?;
+    Ok(count)
+}
+
+fn external_merge_runs<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    src_name: &mut &'static str,
+    dst_name: &mut &'static str,
+    total: usize,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut run_len = SCAN_BATCH;
+    while run_len < total {
+        merge_pass(xteink, src_name, dst_name, total, run_len)?;
+        core::mem::swap(src_name, dst_name);
+        run_len = run_len.saturating_mul(2);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalizeOutcome {
+    Unchanged,
+    UpdatedOnly,
+    NeedsResort,
+}
+
+/// Assign real descending sequences to any newly added books in the top
+/// `RECENT_BOOK_CAP` slots and evict any records past `RECENT_BOOK_CAP` back to
+/// `seq = 0` so they sort into A-Z order.
+#[inline(never)]
+fn finalize_recent_band<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    src_name: &str,
+    dst_name: &str,
+    total: usize,
+    max_open_seq: &mut u32,
+) -> Result<FinalizeOutcome, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let src = xteink
+        .open_file_in_dir(src_name, Mode::ReadOnly)
+        .map_err(|_| ())?;
+    let top_len = RECENT_BOOK_CAP.min(total);
+    let mut top = [[0u8; CATALOG_RECORD_BYTES]; RECENT_BOOK_CAP];
+    for slot in &mut top[..top_len] {
+        read_exact_file(&src, slot)?;
+    }
+
+    let mut new_top = 0usize;
+    let mut active_top = 0usize;
+    for rec in &top[..top_len] {
+        let seq = record_open_seq(rec);
+        if seq == NEW_BOOK_SEQ {
+            new_top += 1;
+        }
+        if seq > 0 {
+            active_top += 1;
+        }
+    }
+
+    // Because `src` is sorted by `seq` descending, records past `RECENT_BOOK_CAP`
+    // have `seq > 0` iff the very first record after the band has `seq > 0`.
+    let has_overflow = if total > RECENT_BOOK_CAP {
+        let mut first_tail = [0u8; CATALOG_RECORD_BYTES];
+        read_exact_file(&src, &mut first_tail)?;
+        record_open_seq(&first_tail) > 0
+    } else {
+        false
+    };
+
+    let needs_compact = (*max_open_seq as u64) + (new_top as u64) > MAX_STORED_SEQ as u64;
+    if new_top == 0 && !has_overflow && !needs_compact {
+        return Ok(FinalizeOutcome::Unchanged);
+    }
+
+    if needs_compact {
+        for (i, rec) in top[..active_top].iter_mut().enumerate() {
+            let seq = (active_top - i) as u32;
+            rec[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].copy_from_slice(&seq.to_le_bytes());
+        }
+        *max_open_seq = active_top as u32;
+    } else if new_top > 0 {
+        let base = *max_open_seq;
+        for (i, rec) in top[..new_top].iter_mut().enumerate() {
+            let seq = base + (new_top - i) as u32;
+            rec[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].copy_from_slice(&seq.to_le_bytes());
+        }
+        *max_open_seq = base + new_top as u32;
+    }
+
+    let dst = xteink
+        .open_file_in_dir(dst_name, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+    flush_record_chunk(&dst, &top[..top_len])?;
+
+    let mut evicted_any = false;
+    if total > top_len {
+        src.seek_from_start((top_len * CATALOG_RECORD_BYTES) as u32)
+            .map_err(|_| ())?;
+        const COPY_BATCH: usize = 16;
+        let mut chunk = [[0u8; CATALOG_RECORD_BYTES]; COPY_BATCH];
+        let mut remaining = total - top_len;
+        while remaining > 0 {
+            let take = COPY_BATCH.min(remaining);
+            for slot in &mut chunk[..take] {
+                read_exact_file(&src, slot)?;
+                if record_open_seq(slot) != 0 {
+                    slot[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].fill(0);
+                    evicted_any = true;
+                }
+            }
+            flush_record_chunk(&dst, &chunk[..take])?;
+            remaining -= take;
+        }
+    }
+
+    Ok(if evicted_any {
+        FinalizeOutcome::NeedsResort
+    } else {
+        FinalizeOutcome::UpdatedOnly
+    })
+}
+
+/// Re-chunk and sort `src_name` into `SCAN_BATCH`-sized sorted runs in
+/// `dst_name` (used only when `finalize_recent_band` evicted records past
+/// `RECENT_BOOK_CAP` back to `seq = 0`).
+#[inline(never)]
+fn sort_temp_file_runs<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    src_name: &str,
+    dst_name: &str,
+    total: usize,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let src = xteink
+        .open_file_in_dir(src_name, Mode::ReadOnly)
+        .map_err(|_| ())?;
+    let dst = xteink
+        .open_file_in_dir(dst_name, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+    let mut batch = [[0u8; CATALOG_RECORD_BYTES]; SCAN_BATCH];
+    let mut remaining = total;
+    while remaining > 0 {
+        let take = SCAN_BATCH.min(remaining);
+        for slot in &mut batch[..take] {
+            read_exact_file(&src, slot)?;
+        }
+        sort_records_in_ram(&mut batch[..take]);
+        flush_record_chunk(&dst, &batch[..take])?;
+        remaining -= take;
+    }
+    Ok(())
+}
+
+fn cleanup_temp_catalogs<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let _ = crate::sd_session::remove_file_reclaiming_clusters(xteink, CATALOG_TEMP_A);
+    let _ = crate::sd_session::remove_file_reclaiming_clusters(xteink, CATALOG_TEMP_B);
+}
+
+fn inspect_existing_catalog<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+) -> Option<(usize, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = xteink.open_file_in_dir(CATALOG_FILE, Mode::ReadOnly).ok()?;
+    let (count, max_seq) = validate_catalog_header_with_flags(&file, true)?;
+    Some((count as usize, max_seq))
+}
+
+#[inline(never)]
+fn commit_empty_catalog<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    fingerprint_hash: u32,
+    max_open_seq: u32,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = xteink
+        .open_file_in_dir(CATALOG_FILE, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+    let header = encode_catalog_header(CATALOG_VERSION, 0, 0, fingerprint_hash, max_open_seq);
+    file.write(&header).map_err(|_| ())?;
+    Ok(())
+}
+
+/// Pass 1 of external sort: walk the card in bounded stack batches of
+/// `SCAN_BATCH` records, preserve metadata from any prior v7 `CATALOG.BIN` (or
+/// backfill from `CACHE2` on upgrade), resolve titles, sort each batch in RAM,
+/// and append the sorted runs to `CATNEW.BIN`.
+#[inline(never)]
+fn collect_sorted_runs<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    xteink: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    total: usize,
+    old_count: usize,
+    active_state_identity: Option<(u32, u32)>,
+    max_open_seq: &mut u32,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let out = xteink
+        .open_file_in_dir(CATALOG_TEMP_A, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+
     let mut cursor = 0usize;
     while cursor < total {
         let mut batch = [[0u8; CATALOG_RECORD_BYTES]; SCAN_BATCH];
@@ -197,6 +536,7 @@ where
                         in_books_dir,
                         byte_size,
                         None,
+                        0,
                     );
                     batch_len += 1;
                 }
@@ -208,29 +548,98 @@ where
         if batch_len != expected || seen < total {
             return Err(());
         }
-        populate_batch_titles(&xteink, &mut batch[..batch_len]);
+        if old_count > 0 {
+            preserve_batch_from_old_catalog(
+                xteink,
+                old_count,
+                &mut batch[..batch_len],
+                max_open_seq,
+            );
+        }
+        populate_batch_metadata(
+            xteink,
+            &mut batch[..batch_len],
+            old_count == 0,
+            active_state_identity,
+            max_open_seq,
+        );
+        sort_records_in_ram(&mut batch[..batch_len]);
         for record in &batch[..batch_len] {
-            file.write(record).map_err(|_| ())?;
+            out.write(record).map_err(|_| ())?;
         }
         cursor += batch_len;
     }
     if cursor != total {
         return Err(());
     }
-    header[4] = CATALOG_VERSION;
-    header[5..7].copy_from_slice(&count.to_le_bytes());
-    header[8..12].copy_from_slice(&fingerprint.hash.to_le_bytes());
-    file.seek_from_start(0).map_err(|_| ())?;
-    file.write(&header).map_err(|_| ())?;
-    Ok(count)
+    Ok(())
+}
+
+/// Stream through the existing v7 `CATALOG.BIN` once for this batch, carrying
+/// over `(last_opened_seq, cached_title)` for matching books and tagging any
+/// brand-new books with `NEW_BOOK_SEQ` so they float into the top-4 recent band.
+#[inline(never)]
+fn preserve_batch_from_old_catalog<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    old_count: usize,
+    batch: &mut [[u8; CATALOG_RECORD_BYTES]],
+    max_open_seq: &mut u32,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Ok(file) = xteink.open_file_in_dir(CATALOG_FILE, Mode::ReadOnly) else {
+        return;
+    };
+    if seek_to_record(&file, 0).is_err() {
+        return;
+    }
+    let mut matched = [false; SCAN_BATCH];
+    let mut old = [0u8; CATALOG_RECORD_BYTES];
+    for _ in 0..old_count {
+        if read_exact_file(&file, &mut old).is_err() {
+            return;
+        }
+        let old_size = &old[4..8];
+        let old_hash = &old[8..12];
+        let old_name = &old[12..76];
+        for (i, record) in batch.iter_mut().enumerate() {
+            if !matched[i]
+                && &record[8..12] == old_hash
+                && &record[4..8] == old_size
+                && &record[12..76] == old_name
+            {
+                matched[i] = true;
+                let seq = record_open_seq(&old).min(MAX_STORED_SEQ);
+                record[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4]
+                    .copy_from_slice(&seq.to_le_bytes());
+                if seq > *max_open_seq {
+                    *max_open_seq = seq;
+                }
+                if record[CATALOG_TITLE_OFFSET] == 0 && old[CATALOG_TITLE_OFFSET] != 0 {
+                    record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES]
+                        .copy_from_slice(
+                            &old[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES],
+                        );
+                }
+                break;
+            }
+        }
+    }
+    for (i, record) in batch.iter_mut().enumerate() {
+        if !matched[i] {
+            record[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4]
+                .copy_from_slice(&NEW_BOOK_SEQ.to_le_bytes());
+        }
+    }
 }
 
 /// Populate `record[92..156]` for a scan batch from any already-cached EPUB
 /// index (`XTEINK/CACHE2/<key>/BOOK*.BIN`) or legacy upload label
-/// (`XTEINK/LABELS/<stem>.TXT`). Opens `CACHE2` and `LABELS` at most once per
-/// batch and stays within 4 simultaneous directory handles (`root`, `xteink`,
-/// `cache2`, `<key>`).
-fn populate_batch_titles<
+/// (`XTEINK/LABELS/<stem>.TXT`). When `backfill_from_cache` is true (upgrade
+/// from v6 or rebuilt after an external delete), also backfills previously
+/// opened books from `POSA/B` while each `CACHE2/<key>` dir is already open.
+fn populate_batch_metadata<
     D,
     T,
     const MAX_DIRS: usize,
@@ -239,6 +648,9 @@ fn populate_batch_titles<
 >(
     xteink: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     batch: &mut [[u8; CATALOG_RECORD_BYTES]],
+    backfill_from_cache: bool,
+    active_state_identity: Option<(u32, u32)>,
+    max_open_seq: &mut u32,
 ) where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -246,18 +658,40 @@ fn populate_batch_titles<
     let mut title = String::<64>::new();
     if let Ok(cache) = xteink.open_dir(proto::cache::CACHE_V2_DIR) {
         for record in batch.iter_mut() {
+            let needs_title = record[CATALOG_TITLE_OFFSET] == 0;
+            let needs_recency = backfill_from_cache && record_open_seq(record) == 0;
+            if !needs_title && !needs_recency {
+                continue;
+            }
             let display_name = fixed_str(&record[12..76]);
             let byte_size = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
             let source_hash = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
             let key = proto::cache::cache_key_for(display_name, byte_size);
             title.clear();
-            if crate::reader_cache_files::read_cached_book_title_in(
+            let (title_ok, has_position) = crate::reader_cache_files::read_cached_book_meta_in(
                 &cache,
                 key.as_str(),
                 (source_hash, byte_size),
                 &mut title,
-            ) {
-                copy_fixed_str(title.as_str(), &mut record[CATALOG_TITLE_OFFSET..]);
+                needs_recency,
+            );
+            if needs_title && title_ok {
+                copy_fixed_str(
+                    title.as_str(),
+                    &mut record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES],
+                );
+            }
+            if has_position {
+                let seq = if active_state_identity == Some((source_hash, byte_size)) {
+                    2u32
+                } else {
+                    1u32
+                };
+                record[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4]
+                    .copy_from_slice(&seq.to_le_bytes());
+                if seq > *max_open_seq {
+                    *max_open_seq = seq;
+                }
             }
         }
     }
@@ -269,16 +703,307 @@ fn populate_batch_titles<
             let open_name = fixed_str(&record[76..92]);
             title.clear();
             if crate::reader_cache_files::read_upload_label_in(&labels, open_name, &mut title) {
-                copy_fixed_str(title.as_str(), &mut record[CATALOG_TITLE_OFFSET..]);
+                copy_fixed_str(
+                    title.as_str(),
+                    &mut record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES],
+                );
             }
         }
     }
 }
 
+/// One bottom-up 2-way external merge pass: merges adjacent sorted runs of
+/// `run_len` records from `src_name` into `dst_name` using bounded stack
+/// buffers (`3 * MERGE_CHUNK * CATALOG_RECORD_BYTES = 3,840 B`).
+#[inline(never)]
+fn merge_pass<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    src_name: &str,
+    dst_name: &str,
+    total: usize,
+    run_len: usize,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let src = xteink
+        .open_file_in_dir(src_name, Mode::ReadOnly)
+        .map_err(|_| ())?;
+    let dst = xteink
+        .open_file_in_dir(dst_name, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+
+    let mut left_buf = [[0u8; CATALOG_RECORD_BYTES]; MERGE_CHUNK];
+    let mut right_buf = [[0u8; CATALOG_RECORD_BYTES]; MERGE_CHUNK];
+    let mut out_buf = [[0u8; CATALOG_RECORD_BYTES]; MERGE_CHUNK];
+
+    let mut pair_start = 0usize;
+    while pair_start < total {
+        let left_end = (pair_start + run_len).min(total);
+        let right_end = (left_end + run_len).min(total);
+        let mut li = pair_start;
+        let mut l_pos = 0usize;
+        let mut l_len = 0usize;
+        let mut ri = left_end;
+        let mut r_pos = 0usize;
+        let mut r_len = 0usize;
+        let mut out_len = 0usize;
+
+        while (l_pos < l_len || li < left_end) && (r_pos < r_len || ri < right_end) {
+            if l_pos == l_len {
+                l_len = read_temp_chunk(&src, li, left_end - li, &mut left_buf)?;
+                li += l_len;
+                l_pos = 0;
+            }
+            if r_pos == r_len {
+                r_len = read_temp_chunk(&src, ri, right_end - ri, &mut right_buf)?;
+                ri += r_len;
+                r_pos = 0;
+            }
+            if compare_catalog_records(&left_buf[l_pos], &right_buf[r_pos]) != Ordering::Greater {
+                out_buf[out_len] = left_buf[l_pos];
+                l_pos += 1;
+            } else {
+                out_buf[out_len] = right_buf[r_pos];
+                r_pos += 1;
+            }
+            out_len += 1;
+            if out_len == MERGE_CHUNK {
+                flush_record_chunk(&dst, &out_buf[..out_len])?;
+                out_len = 0;
+            }
+        }
+        while l_pos < l_len || li < left_end {
+            if l_pos == l_len {
+                l_len = read_temp_chunk(&src, li, left_end - li, &mut left_buf)?;
+                li += l_len;
+                l_pos = 0;
+            }
+            out_buf[out_len] = left_buf[l_pos];
+            l_pos += 1;
+            out_len += 1;
+            if out_len == MERGE_CHUNK {
+                flush_record_chunk(&dst, &out_buf[..out_len])?;
+                out_len = 0;
+            }
+        }
+        while r_pos < r_len || ri < right_end {
+            if r_pos == r_len {
+                r_len = read_temp_chunk(&src, ri, right_end - ri, &mut right_buf)?;
+                ri += r_len;
+                r_pos = 0;
+            }
+            out_buf[out_len] = right_buf[r_pos];
+            r_pos += 1;
+            out_len += 1;
+            if out_len == MERGE_CHUNK {
+                flush_record_chunk(&dst, &out_buf[..out_len])?;
+                out_len = 0;
+            }
+        }
+        if out_len > 0 {
+            flush_record_chunk(&dst, &out_buf[..out_len])?;
+        }
+        pair_start = right_end;
+    }
+    Ok(())
+}
+
+fn read_temp_chunk<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    start_record: usize,
+    remaining: usize,
+    buf: &mut [[u8; CATALOG_RECORD_BYTES]; MERGE_CHUNK],
+) -> Result<usize, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let take = MERGE_CHUNK.min(remaining);
+    file.seek_from_start((start_record * CATALOG_RECORD_BYTES) as u32)
+        .map_err(|_| ())?;
+    for slot in &mut buf[..take] {
+        read_exact_file(file, slot)?;
+    }
+    Ok(take)
+}
+
+fn flush_record_chunk<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    records: &[[u8; CATALOG_RECORD_BYTES]],
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    for record in records {
+        file.write(record).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// Stream the final sorted temp file into `CATALOG.BIN` and commit its valid v7
+/// header only after every record is durable on disk.
+#[inline(never)]
+fn commit_sorted_catalog<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    xteink: &Directory<'_, D, T, ND, NF, NV>,
+    src_name: &str,
+    count: u16,
+    fingerprint_hash: u32,
+    max_open_seq: u32,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    const COPY_BATCH: usize = 16;
+    let src = xteink
+        .open_file_in_dir(src_name, Mode::ReadOnly)
+        .map_err(|_| ())?;
+    let dst = xteink
+        .open_file_in_dir(CATALOG_FILE, Mode::ReadWriteCreateOrTruncate)
+        .map_err(|_| ())?;
+
+    // Keep header deliberately invalid (version=0, count=0) until all records
+    // are written.
+    let uncommitted = encode_catalog_header(0, 0, 0, 0, 0);
+    dst.write(&uncommitted).map_err(|_| ())?;
+
+    let mut chunk = [[0u8; CATALOG_RECORD_BYTES]; COPY_BATCH];
+    let mut remaining = count as usize;
+    while remaining > 0 {
+        let take = COPY_BATCH.min(remaining);
+        for slot in &mut chunk[..take] {
+            read_exact_file(&src, slot)?;
+        }
+        flush_record_chunk(&dst, &chunk[..take])?;
+        remaining -= take;
+    }
+
+    let committed =
+        encode_catalog_header(CATALOG_VERSION, count, 0, fingerprint_hash, max_open_seq);
+    dst.seek_from_start(0).map_err(|_| ())?;
+    dst.write(&committed).map_err(|_| ())?;
+    Ok(())
+}
+
+fn encode_catalog_header(
+    version: u8,
+    count: u16,
+    flags: u8,
+    fingerprint_hash: u32,
+    max_open_seq: u32,
+) -> [u8; CATALOG_HEADER_BYTES] {
+    let mut header = [0u8; CATALOG_HEADER_BYTES];
+    header[..4].copy_from_slice(CATALOG_MAGIC);
+    header[4] = version;
+    header[5..7].copy_from_slice(&count.to_le_bytes());
+    header[7] = flags;
+    header[8..12].copy_from_slice(&fingerprint_hash.to_le_bytes());
+    header[12..16].copy_from_slice(&max_open_seq.to_le_bytes());
+    header
+}
+
+fn sort_records_in_ram(records: &mut [[u8; CATALOG_RECORD_BYTES]]) {
+    for i in 1..records.len() {
+        let mut j = i;
+        while j > 0 && compare_catalog_records(&records[j - 1], &records[j]) == Ordering::Greater {
+            records.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+/// Total order for Library rows:
+/// 1. Started books first, ordered by `last_opened_seq` descending (0 = unopened).
+/// 2. Case-insensitive A-Z by resolved display label (what Library renders).
+/// 3. Deterministic tie-breakers: exact label, `display_name`, `open_name`, size, hash.
+fn compare_catalog_records(
+    a: &[u8; CATALOG_RECORD_BYTES],
+    b: &[u8; CATALOG_RECORD_BYTES],
+) -> Ordering {
+    let seq_a = record_open_seq(a);
+    let seq_b = record_open_seq(b);
+    let seq_ord = seq_b.cmp(&seq_a);
+    if seq_ord != Ordering::Equal {
+        return seq_ord;
+    }
+
+    let mut derived_a = String::<64>::new();
+    let mut derived_b = String::<64>::new();
+    let label_a = resolved_record_label(a, &mut derived_a);
+    let label_b = resolved_record_label(b, &mut derived_b);
+    let label_ord = cmp_ascii_ignore_case(label_a, label_b).then_with(|| label_a.cmp(label_b));
+    if label_ord != Ordering::Equal {
+        return label_ord;
+    }
+
+    let name_a = fixed_str(&a[12..76]);
+    let name_b = fixed_str(&b[12..76]);
+    cmp_ascii_ignore_case(name_a, name_b)
+        .then_with(|| name_a.cmp(name_b))
+        .then_with(|| fixed_str(&a[76..92]).cmp(fixed_str(&b[76..92])))
+        .then_with(|| {
+            u32::from_le_bytes([a[4], a[5], a[6], a[7]])
+                .cmp(&u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
+        })
+        .then_with(|| {
+            u32::from_le_bytes([a[8], a[9], a[10], a[11]])
+                .cmp(&u32::from_le_bytes([b[8], b[9], b[10], b[11]]))
+        })
+}
+
+fn resolved_record_label<'a>(
+    record: &'a [u8; CATALOG_RECORD_BYTES],
+    derived: &'a mut String<64>,
+) -> &'a str {
+    let cached =
+        fixed_str(&record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES]);
+    if !cached.is_empty() {
+        return cached;
+    }
+    derived.clear();
+    derive_catalog_label(
+        fixed_str(&record[12..76]),
+        fixed_str(&record[76..92]),
+        derived,
+    );
+    derived.as_str()
+}
+
+fn record_open_seq(record: &[u8; CATALOG_RECORD_BYTES]) -> u32 {
+    u32::from_le_bytes([
+        record[CATALOG_SEQ_OFFSET],
+        record[CATALOG_SEQ_OFFSET + 1],
+        record[CATALOG_SEQ_OFFSET + 2],
+        record[CATALOG_SEQ_OFFSET + 3],
+    ])
+}
+
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    for (ca, cb) in a.bytes().zip(b.bytes()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// Update one catalog record's cached display title in place inside
 /// `XTEINK/CATALOG.BIN`. Verifies the header, record count, and book identity
 /// before writing, and skips the write entirely when the stored title already
-/// matches. Returns `true` when `CATALOG.BIN` now holds `title` for this book.
+/// matches.
+///
+/// Only recent-band records (`last_opened_seq > 0`, ordered by recency rather
+/// than title) are patched in place: overwriting a `seq == 0` record's title
+/// in the A-Z tail without relocating it would violate the sorted-tail
+/// invariant if a multi-pass open is cancelled before promotion. Completed
+/// opens persist the resolved title atomically inside
+/// [`promote_catalog_entry_from_root`].
+///
+/// Returns `true` when `CATALOG.BIN` now holds `title` for this book.
 pub(crate) fn update_catalog_title_from_root<
     D,
     T,
@@ -325,9 +1050,12 @@ where
     if (rh, rs) != source_identity {
         return false;
     }
+    if record_open_seq(&record) == 0 {
+        return false;
+    }
     let mut encoded = [0u8; CATALOG_TITLE_BYTES];
     copy_fixed_str(title, &mut encoded);
-    if record[CATALOG_TITLE_OFFSET..] == encoded {
+    if record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES] == encoded {
         return true;
     }
     let title_offset =
@@ -336,6 +1064,239 @@ where
         return false;
     }
     file.write(&encoded).is_ok()
+}
+
+/// Promote the book at `index` to index 0 (most recently active) inside
+/// `XTEINK/CATALOG.BIN`, bumping `last_opened_seq`, optionally syncing its
+/// cached EPUB title in the same write, and enforcing the `RECENT_BOOK_CAP`
+/// (top-4) recent band: when `index >= RECENT_BOOK_CAP` and slot
+/// `RECENT_BOOK_CAP - 1` is already active (`seq > 0`), that evicted book is
+/// cleared to `seq = 0` and inserted at its exact case-insensitive A-Z position
+/// in `RECENT_BOOK_CAP..count`.
+///
+/// Returns `Some((moved_to_zero, evicted_to))` on success, where
+/// `moved_to_zero` is `true` iff `index > 0` rotated into slot 0 and
+/// `evicted_to` is `Some(target)` when slot `RECENT_BOOK_CAP - 1` was evicted
+/// into index `target`.
+#[inline(never)]
+pub(crate) fn promote_catalog_entry_from_root<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    index: usize,
+    source_identity: (u32, u32),
+    title: Option<&str>,
+) -> Option<(bool, Option<u16>)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let xteink = root.open_dir(CATALOG_ROOT_DIR).ok()?;
+    let file = xteink
+        .open_file_in_dir(CATALOG_FILE, Mode::ReadWriteAppend)
+        .ok()?;
+    file.seek_from_start(0).ok()?;
+    let (count, mut max_open_seq) = validate_catalog_header_with_flags(&file, false)?;
+    if index >= count as usize {
+        return None;
+    }
+    seek_to_record(&file, index).ok()?;
+    let mut record = [0u8; CATALOG_RECORD_BYTES];
+    read_exact_file(&file, &mut record).ok()?;
+    let rh = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
+    let rs = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+    if (rh, rs) != source_identity {
+        return None;
+    }
+
+    let old_seq = record_open_seq(&record);
+    let mut encoded_title = [0u8; CATALOG_TITLE_BYTES];
+    let title_changed = match title {
+        Some(t) if !t.is_empty() => {
+            copy_fixed_str(t, &mut encoded_title);
+            record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES]
+                != encoded_title
+        }
+        _ => false,
+    };
+
+    let already_top = index == 0 && old_seq > 0 && old_seq == max_open_seq;
+    if already_top && !title_changed {
+        return Some((false, None));
+    }
+
+    let mut header_seq_changed = false;
+    let new_seq = if already_top {
+        old_seq
+    } else {
+        if max_open_seq >= MAX_STORED_SEQ {
+            max_open_seq = compact_top_recent_seqs(&file, count as usize).ok()?;
+        }
+        max_open_seq += 1;
+        header_seq_changed = true;
+        max_open_seq
+    };
+    record[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].copy_from_slice(&new_seq.to_le_bytes());
+    if title_changed {
+        record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES]
+            .copy_from_slice(&encoded_title);
+    }
+
+    let mut evicted_to: Option<u16> = None;
+    if index >= RECENT_BOOK_CAP {
+        let mut evicted = [0u8; CATALOG_RECORD_BYTES];
+        seek_to_record(&file, RECENT_BOOK_CAP - 1).ok()?;
+        read_exact_file(&file, &mut evicted).ok()?;
+        if record_open_seq(&evicted) > 0 {
+            evicted[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].fill(0);
+            let target = find_evicted_insert_index(&file, count as usize, index, &evicted).ok()?;
+            shift_records_right(&file, 0, RECENT_BOOK_CAP - 1).ok()?;
+            seek_to_record(&file, 0).ok()?;
+            file.write(&record).ok()?;
+            if target < index {
+                shift_records_right(&file, target, index).ok()?;
+            } else if target > index {
+                shift_records_left(&file, index + 1, target + 1).ok()?;
+            }
+            seek_to_record(&file, target).ok()?;
+            file.write(&evicted).ok()?;
+            evicted_to = Some(target as u16);
+        } else {
+            shift_records_right(&file, 0, index).ok()?;
+            seek_to_record(&file, 0).ok()?;
+            file.write(&record).ok()?;
+        }
+    } else {
+        if index > 0 {
+            shift_records_right(&file, 0, index).ok()?;
+        }
+        seek_to_record(&file, 0).ok()?;
+        file.write(&record).ok()?;
+    }
+
+    if header_seq_changed {
+        file.seek_from_start(12).ok()?;
+        file.write(&max_open_seq.to_le_bytes()).ok()?;
+    }
+    Some((index > 0, evicted_to))
+}
+
+#[inline(never)]
+fn compact_top_recent_seqs<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    count: usize,
+) -> Result<u32, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let top_len = RECENT_BOOK_CAP.min(count);
+    let mut top = [[0u8; CATALOG_RECORD_BYTES]; RECENT_BOOK_CAP];
+    seek_to_record(file, 0)?;
+    for slot in &mut top[..top_len] {
+        read_exact_file(file, slot)?;
+    }
+    let active = top[..top_len]
+        .iter()
+        .take_while(|rec| record_open_seq(rec) > 0)
+        .count();
+    for (i, rec) in top[..active].iter_mut().enumerate() {
+        let seq = (active - i) as u32;
+        rec[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4].copy_from_slice(&seq.to_le_bytes());
+    }
+    seek_to_record(file, 0)?;
+    flush_record_chunk(file, &top[..active])?;
+    Ok(active as u32)
+}
+
+/// Find the A-Z insertion index for `evicted` (`seq == 0`) within the sorted
+/// tail `RECENT_BOOK_CAP..count`, skipping `vacated` (the record being
+/// promoted out of the tail).
+#[inline(never)]
+fn find_evicted_insert_index<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    count: usize,
+    vacated: usize,
+    evicted: &[u8; CATALOG_RECORD_BYTES],
+) -> Result<usize, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut rank = 0usize;
+    let mut probe = [0u8; CATALOG_RECORD_BYTES];
+    seek_to_record(file, RECENT_BOOK_CAP)?;
+    for k in RECENT_BOOK_CAP..count {
+        read_exact_file(file, &mut probe)?;
+        if k == vacated {
+            continue;
+        }
+        if compare_catalog_records(&probe, evicted) != Ordering::Greater {
+            rank += 1;
+        }
+    }
+    Ok(RECENT_BOOK_CAP + rank)
+}
+
+/// Shift records `[start..end)` right by 1 to `[start + 1..end + 1)` using a
+/// bounded stack chunk (reverse order so reads never clobber unread records).
+#[inline(never)]
+fn shift_records_right<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    start: usize,
+    end: usize,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    const SHIFT_BATCH: usize = 8;
+    let mut chunk = [[0u8; CATALOG_RECORD_BYTES]; SHIFT_BATCH];
+    let mut remaining = end.saturating_sub(start);
+    while remaining > 0 {
+        let take = SHIFT_BATCH.min(remaining);
+        let src_start = start + remaining - take;
+        seek_to_record(file, src_start)?;
+        for slot in &mut chunk[..take] {
+            read_exact_file(file, slot)?;
+        }
+        seek_to_record(file, src_start + 1)?;
+        flush_record_chunk(file, &chunk[..take])?;
+        remaining -= take;
+    }
+    Ok(())
+}
+
+/// Shift records `[start..end)` left by 1 to `[start - 1..end - 1)` using a
+/// bounded stack chunk (forward order so reads never clobber unread records).
+#[inline(never)]
+fn shift_records_left<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    start: usize,
+    end: usize,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    const SHIFT_BATCH: usize = 8;
+    let mut chunk = [[0u8; CATALOG_RECORD_BYTES]; SHIFT_BATCH];
+    let mut cursor = start;
+    while cursor < end {
+        let take = SHIFT_BATCH.min(end - cursor);
+        seek_to_record(file, cursor)?;
+        for slot in &mut chunk[..take] {
+            read_exact_file(file, slot)?;
+        }
+        seek_to_record(file, cursor - 1)?;
+        flush_record_chunk(file, &chunk[..take])?;
+        cursor += take;
+    }
+    Ok(())
 }
 
 fn validate_catalog_header<
@@ -351,9 +1312,30 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    validate_catalog_header_with_flags(file, false).map(|(count, _)| count)
+}
+
+fn validate_catalog_header_with_flags<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    allow_stale: bool,
+) -> Option<(u16, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let mut header = [0u8; CATALOG_HEADER_BYTES];
     read_exact_file(file, &mut header).ok()?;
     if &header[..4] != CATALOG_MAGIC || header[4] != CATALOG_VERSION {
+        return None;
+    }
+    let flags = header[7];
+    if flags != 0 && !(allow_stale && flags == CATALOG_FLAG_STALE) {
         return None;
     }
     let count = u16::from_le_bytes([header[5], header[6]]);
@@ -362,7 +1344,8 @@ where
     if file.length() as usize != expected_len {
         return None;
     }
-    Some(count)
+    let max_open_seq = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    Some((count, max_open_seq))
 }
 
 /// Open CATALOG.BIN read-only, validate its header, and hand the file plus its
@@ -415,6 +1398,7 @@ where
         library.set_catalog_total(count);
         library.begin_window(0);
         if count == 0 {
+            library.set_recent_count(0);
             return Ok(None);
         }
         let mut record = [0u8; CATALOG_RECORD_BYTES];
@@ -502,14 +1486,21 @@ where
         library.set_catalog_total(count);
         library.begin_window(start);
         if start >= count as usize {
+            if start == 0 {
+                library.set_recent_count(0);
+            }
             return Ok(());
         }
         seek_to_record(file, start)?;
         let take = LIBRARY_WINDOW.min(count as usize - start);
         let mut record = [0u8; CATALOG_RECORD_BYTES];
-        for _ in 0..take {
+        let mut recent = 0u8;
+        for idx in 0..take {
             read_exact_file(file, &mut record)?;
             let decoded = decode_record(&record);
+            if start == 0 && idx < RECENT_BOOK_CAP && decoded.last_opened_seq > 0 {
+                recent += 1;
+            }
             library.push_window_entry(
                 decoded.display_name.as_str(),
                 decoded.open_name.as_str(),
@@ -518,6 +1509,9 @@ where
                 decoded.source_hash,
                 decoded.label_override(),
             );
+        }
+        if start == 0 {
+            library.set_recent_count(recent);
         }
         Ok(())
     })
@@ -667,6 +1661,7 @@ where
     file.seek_from_start(offset).map_err(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_record(
     record: &mut [u8; CATALOG_RECORD_BYTES],
     display_name: &str,
@@ -674,6 +1669,7 @@ fn encode_record(
     in_books_dir: bool,
     byte_size: u32,
     cached_title: Option<&str>,
+    last_opened_seq: u32,
 ) {
     record.fill(0);
     record[0] = in_books_dir as u8;
@@ -682,8 +1678,13 @@ fn encode_record(
     copy_fixed_str(display_name, &mut record[12..76]);
     copy_fixed(open_name.as_bytes(), &mut record[76..92]);
     if let Some(title) = cached_title {
-        copy_fixed_str(title, &mut record[CATALOG_TITLE_OFFSET..]);
+        copy_fixed_str(
+            title,
+            &mut record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES],
+        );
     }
+    record[CATALOG_SEQ_OFFSET..CATALOG_SEQ_OFFSET + 4]
+        .copy_from_slice(&last_opened_seq.to_le_bytes());
 }
 
 pub(crate) fn decode_record(record: &[u8; CATALOG_RECORD_BYTES]) -> CatalogRecord {
@@ -692,7 +1693,9 @@ pub(crate) fn decode_record(record: &[u8; CATALOG_RECORD_BYTES]) -> CatalogRecor
     let mut open_name = String::<16>::new();
     let _ = open_name.push_str(fixed_str(&record[76..92]));
     let mut cached_title = String::<64>::new();
-    let _ = cached_title.push_str(fixed_str(&record[CATALOG_TITLE_OFFSET..]));
+    let _ = cached_title.push_str(fixed_str(
+        &record[CATALOG_TITLE_OFFSET..CATALOG_TITLE_OFFSET + CATALOG_TITLE_BYTES],
+    ));
     CatalogRecord {
         display_name,
         open_name,
@@ -700,6 +1703,7 @@ pub(crate) fn decode_record(record: &[u8; CATALOG_RECORD_BYTES]) -> CatalogRecor
         in_books_dir: record[0] != 0,
         byte_size: u32::from_le_bytes([record[4], record[5], record[6], record[7]]),
         source_hash: u32::from_le_bytes([record[8], record[9], record[10], record[11]]),
+        last_opened_seq: record_open_seq(record),
     }
 }
 

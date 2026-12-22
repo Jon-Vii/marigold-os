@@ -54,6 +54,56 @@ impl ReaderSource {
     }
 }
 
+/// Number of most-recently-opened or newly-added books kept pinned above the
+/// A-Z shelf in Library (`CATALOG.BIN` v7).
+pub const RECENT_BOOK_CAP: u16 = 4;
+
+/// Remap a catalog index after promoting record `from` to index 0.
+///
+/// When `evicted_to` is `None`, the recent band was not full (or `from` was
+/// already inside it), so `0..from` shifts down by 1. When `evicted_to` is
+/// `Some(target)`, the recent band was full at [`RECENT_BOOK_CAP`]: `0..cap-1`
+/// shifts down by 1, the evicted slot `cap-1` moves into its sorted A-Z slot
+/// `target`, and entries between `from` and `target` shift by 1.
+pub const fn remap_promoted_index(index: u16, from: u16, evicted_to: Option<u16>) -> u16 {
+    if index == from {
+        return 0;
+    }
+    match evicted_to {
+        None => {
+            if index < from {
+                index + 1
+            } else {
+                index
+            }
+        }
+        Some(target) => {
+            let cap_last = RECENT_BOOK_CAP - 1;
+            if index < cap_last {
+                index + 1
+            } else if index == cap_last {
+                target
+            } else if target < from && index >= target && index < from {
+                index + 1
+            } else if target > from && index > from && index <= target {
+                index - 1
+            } else {
+                index
+            }
+        }
+    }
+}
+
+/// Remap a `book_id` after promoting SD catalog record `from` to index 0.
+pub fn remap_promoted_book_id(book_id: u32, from: u16, evicted_to: Option<u16>) -> u32 {
+    match ReaderSource::from_book_id(book_id) {
+        ReaderSource::Sd { index } => {
+            ReaderSource::sd(remap_promoted_index(index, from, evicted_to)).book_id()
+        }
+        ReaderSource::BuiltIn { .. } => book_id,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Power,
@@ -546,6 +596,82 @@ impl StorageCommand {
             portrait,
         })
     }
+
+    /// Remap any embedded SD book index/id after promoting catalog record
+    /// `from` to index 0.
+    pub fn remap_promoted_book(self, from: u16, evicted_to: Option<u16>) -> Self {
+        match self {
+            Self::OpenBook {
+                request_id,
+                book_id,
+                index,
+                chapter,
+                target_pages,
+                type_settings,
+                custom_font_index,
+                portrait,
+            } => Self::OpenBook {
+                request_id,
+                book_id: remap_promoted_book_id(book_id, from, evicted_to),
+                index: remap_promoted_index(index, from, evicted_to),
+                chapter,
+                target_pages,
+                type_settings,
+                custom_font_index,
+                portrait,
+            },
+            Self::ExtendSection {
+                request_id,
+                book_id,
+                index,
+                chapter,
+                target_pages,
+                type_settings,
+                custom_font_index,
+                portrait,
+            } => Self::ExtendSection {
+                request_id,
+                book_id: remap_promoted_book_id(book_id, from, evicted_to),
+                index: remap_promoted_index(index, from, evicted_to),
+                chapter,
+                target_pages,
+                type_settings,
+                custom_font_index,
+                portrait,
+            },
+            Self::LoadChapters {
+                request_id,
+                book_id,
+                index,
+            } => Self::LoadChapters {
+                request_id,
+                book_id: remap_promoted_book_id(book_id, from, evicted_to),
+                index: remap_promoted_index(index, from, evicted_to),
+            },
+            Self::JumpChapter {
+                request_id,
+                book_id,
+                index,
+                chapter,
+                type_settings,
+                custom_font_index,
+                portrait,
+            } => Self::JumpChapter {
+                request_id,
+                book_id: remap_promoted_book_id(book_id, from, evicted_to),
+                index: remap_promoted_index(index, from, evicted_to),
+                chapter,
+                type_settings,
+                custom_font_index,
+                portrait,
+            },
+            Self::StoreProgress(mut state) => {
+                state.book_id = remap_promoted_book_id(state.book_id, from, evicted_to);
+                Self::StoreProgress(state)
+            }
+            other => other,
+        }
+    }
 }
 
 /// The sync session's storage-admission rules. Granting the loan is one-way:
@@ -679,6 +805,14 @@ pub enum DisplayEvent {
 pub enum LibraryEvent {
     Scanned {
         count: u16,
+    },
+    /// The SD catalog moved book `from` to index 0 (most recently opened),
+    /// optionally evicting the oldest recent book to `evicted_to` in the A-Z
+    /// section. Remaps the active `book_id` (and Library cursor when visible)
+    /// so the reducer stays in lockstep with `CATALOG.BIN`.
+    BookPromoted {
+        from: u16,
+        evicted_to: Option<u16>,
     },
     Loaded {
         book_id: u32,
@@ -1278,6 +1412,15 @@ impl ReaderState {
                     if self.read_request_pending {
                         self.read_request_pending = false;
                     }
+                }
+            }
+            LibraryEvent::BookPromoted { from, evicted_to } => {
+                self.book_id = remap_promoted_book_id(self.book_id, from, evicted_to);
+                if self.view == AppView::Library {
+                    self.selection = remap_promoted_index(self.selection, from, evicted_to);
+                    self.dirty = Rect::FULL;
+                } else if self.view == AppView::Home {
+                    self.dirty = Rect::FULL;
                 }
             }
             LibraryEvent::Loaded {
@@ -3797,6 +3940,85 @@ mod tests {
             assert!(pct >= prev, "non-monotonic at {mv} mV: {pct} < {prev}");
             assert!(pct <= 100);
             prev = pct;
+        }
+    }
+
+    #[test]
+    fn book_promoted_remaps_active_book_selection_and_commands() {
+        assert_eq!(remap_promoted_index(3, 3, None), 0);
+        assert_eq!(remap_promoted_index(0, 3, None), 1);
+        assert_eq!(remap_promoted_index(2, 3, None), 3);
+        assert_eq!(remap_promoted_index(4, 3, None), 4);
+        // Full-band eviction bijection: from=6, evicted slot 3 -> target=9.
+        let mut seen = [false; 10];
+        for i in 0..10u16 {
+            let mapped = remap_promoted_index(i, 6, Some(9));
+            assert!(!seen[mapped as usize], "duplicate mapped index {mapped}");
+            seen[mapped as usize] = true;
+        }
+        assert_eq!(remap_promoted_index(6, 6, Some(9)), 0);
+        assert_eq!(remap_promoted_index(3, 6, Some(9)), 9);
+        assert_eq!(remap_promoted_index(7, 6, Some(9)), 6);
+        // Full-band eviction bijection: from=6, evicted slot 3 -> target=4.
+        let mut seen2 = [false; 10];
+        for i in 0..10u16 {
+            let mapped = remap_promoted_index(i, 6, Some(4));
+            assert!(!seen2[mapped as usize], "duplicate mapped index {mapped}");
+            seen2[mapped as usize] = true;
+        }
+        assert_eq!(remap_promoted_index(6, 6, Some(4)), 0);
+        assert_eq!(remap_promoted_index(3, 6, Some(4)), 4);
+        assert_eq!(remap_promoted_index(4, 6, Some(4)), 5);
+
+        assert_eq!(remap_promoted_book_id(1, 3, None), 1); // built-in unchanged
+        assert_eq!(
+            remap_promoted_book_id(ReaderSource::sd(3).book_id(), 3, None),
+            ReaderSource::sd(0).book_id()
+        );
+        assert_eq!(
+            remap_promoted_book_id(ReaderSource::sd(1).book_id(), 3, None),
+            ReaderSource::sd(2).book_id()
+        );
+
+        let mut state = ReaderState::boot()
+            .apply_library_event(CTX, LibraryEvent::Scanned { count: 5 })
+            .apply_input(CTX, InputEvent::button(Button::Back)) // Home -> Library
+            .apply_input(CTX, InputEvent::button(Button::Next))
+            .apply_input(CTX, InputEvent::button(Button::Next))
+            .apply_input(CTX, InputEvent::button(Button::Next)); // selection = 3
+        assert_eq!(state.view, AppView::Library);
+        assert_eq!(state.selection, 3);
+
+        // Open index 3, then firmware promotes 3 -> 0.
+        state = state.apply_input(CTX, InputEvent::button(Button::Confirm));
+        assert_eq!(state.view, AppView::Reading);
+        assert_eq!(state.book_id, ReaderSource::sd(3).book_id());
+        state = state.apply_library_event(
+            CTX,
+            LibraryEvent::BookPromoted {
+                from: 3,
+                evicted_to: None,
+            },
+        );
+        assert_eq!(state.book_id, ReaderSource::sd(0).book_id());
+
+        // StorageCommand remapping keeps queued open/progress commands aligned.
+        let cmd = StorageCommand::OpenBook {
+            request_id: 7,
+            book_id: ReaderSource::sd(3).book_id(),
+            index: 3,
+            chapter: 0,
+            target_pages: 0,
+            type_settings: TypeSettings::DEFAULT,
+            custom_font_index: 0,
+            portrait: false,
+        };
+        match cmd.remap_promoted_book(3, None) {
+            StorageCommand::OpenBook { book_id, index, .. } => {
+                assert_eq!(book_id, ReaderSource::sd(0).book_id());
+                assert_eq!(index, 0);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }
