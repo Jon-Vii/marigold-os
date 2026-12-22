@@ -457,17 +457,17 @@ pub const fn toc_visible_rows(portrait: bool) -> usize {
     }
 }
 
-/// Absolute TOC index of the first visible Contents row that keeps
-/// `selection` on screen. Shared by the renderer and the firmware's TOC
-/// window loader so both agree on which slice must be resident.
+/// Absolute TOC index of the first visible Contents row on `selection`'s
+/// page (paged scrolling: rows stay stationary while the arrow steps within a
+/// page, and crossing the last row flips cleanly to the next page). Shared by
+/// the renderer and the firmware's TOC window loader so both agree on which
+/// slice must be resident.
 pub fn toc_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
     let rows = toc_visible_rows(portrait);
-    let start = if selection >= rows {
-        selection + 1 - rows
-    } else {
-        0
-    };
-    start.min(total.saturating_sub(rows))
+    if rows == 0 || total == 0 {
+        return 0;
+    }
+    (selection.min(total - 1) / rows) * rows
 }
 
 fn render_chapters(fb: &mut Framebuffer, shell: &UiShell<'_>) {
@@ -1590,6 +1590,48 @@ mod tests {
             );
             assert!(start + landscape_visible <= total);
             assert_eq!(settings_scroll_start(sel, total, true), 0);
+        }
+    }
+
+    #[test]
+    fn toc_scroll_start_pages_cleanly_in_both_orientations() {
+        // Empty catalog always returns 0.
+        assert_eq!(toc_scroll_start(0, 0, true), 0);
+        assert_eq!(toc_scroll_start(5, 0, false), 0);
+
+        for (portrait, rows) in [(true, 15usize), (false, 9usize)] {
+            assert_eq!(toc_visible_rows(portrait), rows);
+            let total = 60;
+            for sel in 0..total {
+                let start = toc_scroll_start(sel, total, portrait);
+                assert_eq!(start % rows, 0);
+                assert!(
+                    sel >= start && sel < start + rows,
+                    "portrait={portrait} sel={sel} out of page {start}..{}",
+                    start + rows
+                );
+            }
+            // Mid-book chapter lands inside its page with chapters visible both
+            // above and below (not pinned to the bottom row).
+            assert_eq!(toc_scroll_start(24, total, true), 15);
+            assert_eq!(toc_scroll_start(24, total, false), 18);
+
+            // Partial last page starts on the page boundary rather than sliding
+            // back to fill `rows` entries.
+            let partial_total = rows * 2 + 3;
+            assert_eq!(
+                toc_scroll_start(rows * 2, partial_total, portrait),
+                rows * 2
+            );
+            assert_eq!(
+                toc_scroll_start(partial_total - 1, partial_total, portrait),
+                rows * 2
+            );
+            // Out-of-bounds selection clamps to the last chapter's page.
+            assert_eq!(
+                toc_scroll_start(partial_total + 50, partial_total, portrait),
+                rows * 2
+            );
         }
     }
 
