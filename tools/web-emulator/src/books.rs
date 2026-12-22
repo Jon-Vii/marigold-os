@@ -59,12 +59,15 @@ pub const SHELF: [BookSource; 8] = [
     },
 ];
 
-struct Block {
-    record: BlockRecord,
-    text: String,
-    style: FontStyle,
-    page_break_before: bool,
-    paragraph_end: bool,
+pub(crate) const MAX_BOOK_BLOCKS: usize = u16::MAX as usize;
+
+pub(crate) struct Block {
+    pub record: BlockRecord,
+    pub text: String,
+    pub style: FontStyle,
+    pub page_break_before: bool,
+    pub paragraph_end: bool,
+    pub paragraph_start: bool,
 }
 
 pub struct Chapter {
@@ -121,6 +124,13 @@ impl ReadingBlocks for BookStore {
             .unwrap_or(true)
     }
 
+    fn paragraph_start(&self, index: usize) -> bool {
+        self.blocks
+            .get(index)
+            .map(|block| block.paragraph_start)
+            .unwrap_or(false)
+    }
+
     fn type_settings(&self) -> TypeSettings {
         self.settings
     }
@@ -143,6 +153,39 @@ impl BookStore {
         parse(source.text, &mut store, &mut chapter_blocks);
         store.finish_line_counts();
         store.paginate(&chapter_blocks);
+        store
+    }
+
+    pub(crate) fn from_prewrapped_blocks(
+        mut blocks: Vec<Block>,
+        mut chapters: Vec<Chapter>,
+        chapter_blocks: &[usize],
+        settings: TypeSettings,
+        portrait: bool,
+    ) -> Self {
+        if blocks.len() > MAX_BOOK_BLOCKS {
+            blocks.truncate(MAX_BOOK_BLOCKS);
+            if let Some(last) = blocks.last_mut() {
+                last.paragraph_end = true;
+            }
+        }
+        let max_blocks = blocks.len();
+        let mut kept_chapter_blocks = Vec::with_capacity(chapter_blocks.len());
+        let mut kept_chapters = Vec::with_capacity(chapters.len());
+        for (chapter, &block_idx) in chapters.drain(..).zip(chapter_blocks.iter()) {
+            if block_idx < max_blocks {
+                kept_chapters.push(chapter);
+                kept_chapter_blocks.push(block_idx);
+            }
+        }
+        let mut store = Self {
+            blocks,
+            settings,
+            portrait,
+            pages: Vec::new(),
+            chapters: kept_chapters,
+        };
+        store.paginate(&kept_chapter_blocks);
         store
     }
 
@@ -213,8 +256,18 @@ impl BookStore {
         self.pages.clear();
         let mut cursor = PageCursor::new();
         let mut chapter_cursor = 0usize;
-        while let Some(page) = cursor.next_page(self) {
-            let end = usize::from(page.first_block) + usize::from(page.block_count);
+        let mut last_end = 0usize;
+        while self.pages.len() < u16::MAX as usize {
+            let Some(page) = cursor.next_page(self) else {
+                break;
+            };
+            let first = usize::from(page.first_block);
+            let count = usize::from(page.block_count);
+            let end = first.saturating_add(count);
+            if count == 0 || end <= last_end || end > self.blocks.len() {
+                break;
+            }
+            last_end = end;
             while chapter_cursor < chapter_blocks.len() && chapter_blocks[chapter_cursor] < end {
                 self.chapters[chapter_cursor].start_page = self.pages.len() as u16;
                 chapter_cursor += 1;
@@ -252,6 +305,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
             style: FontStyle::Regular,
             page_break_before: false,
             paragraph_end: true,
+            paragraph_start: true,
         });
     };
     let flush_verse = |store: &mut BookStore, verse_run: &mut Vec<String>| {
@@ -263,6 +317,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
                 style: FontStyle::Regular,
                 page_break_before: false,
                 paragraph_end: index + 1 == count,
+                paragraph_start: index == 0,
             });
         }
         if count > 0 {
@@ -274,6 +329,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
                 style: FontStyle::Regular,
                 page_break_before: false,
                 paragraph_end: true,
+                paragraph_start: true,
             });
         }
     };
@@ -294,6 +350,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
                 style: FontStyle::Bold,
                 page_break_before: !store.blocks.is_empty(),
                 paragraph_end: true,
+                paragraph_start: true,
             });
         } else if let Some(quote) = line.strip_prefix("> ") {
             flush_paragraph(store, &mut paragraph);
@@ -304,6 +361,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
                 style: FontStyle::Italic,
                 page_break_before: false,
                 paragraph_end: true,
+                paragraph_start: true,
             });
         } else if let Some(verse) = line.strip_prefix("~ ") {
             flush_paragraph(store, &mut paragraph);
@@ -317,6 +375,7 @@ fn parse(text: &str, store: &mut BookStore, chapter_blocks: &mut Vec<usize>) {
                 style: FontStyle::Regular,
                 page_break_before: false,
                 paragraph_end: true,
+                paragraph_start: true,
             });
         } else if line.is_empty() {
             flush_paragraph(store, &mut paragraph);
