@@ -106,7 +106,7 @@ jobs:
         run: python3 -m unittest discover -s tools/bench -p 'test_*.py'
 
       - name: Web flasher safety contract
-        run: tools/verify_web_flasher.sh web --safety-only
+        run: tools/verify_web_flasher.sh site --safety-only
 
       - name: Upload golden frame diffs
         if: failure()

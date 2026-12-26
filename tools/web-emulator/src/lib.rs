@@ -53,6 +53,8 @@ struct WebEmulator {
     fb: Framebuffer,
     rgba: Vec<u8>,
     sleeping: bool,
+    /// Dropped editions standing in for a built-in book, by shelf index.
+    editions: [Option<LoadedEpub>; SHELF.len()],
     epubs: Vec<LoadedEpub>,
     last_epub_title: String,
     last_epub_author: String,
@@ -75,6 +77,7 @@ impl WebEmulator {
             fb: Framebuffer::new(),
             rgba: vec![0; WIDTH * HEIGHT * 4],
             sleeping: false,
+            editions: [const { None }; SHELF.len()],
             epubs: Vec::new(),
             last_epub_title: String::new(),
             last_epub_author: String::new(),
@@ -110,15 +113,17 @@ impl WebEmulator {
         SHELF.len() + self.epubs.len()
     }
 
-    /// Parse a dropped `.epub` byte slice and mount it onto the virtual shelf
-    /// without changing the active view, book, chapter, or page.
-    fn mount_epub(&mut self, bytes: Vec<u8>) -> Result<u16, String> {
-        self.last_epub_error.clear();
-        let loaded = LoadedEpub::from_bytes(bytes)?;
-        self.last_epub_title = loaded.title.clone();
-        self.last_epub_author = loaded.author.clone();
-
-        // Replace an existing dropped book with the same title/author, or append up to cap.
+    /// Put a parsed EPUB on the shelf and return its index. An edition of a
+    /// built-in book takes that book's place; one dropped before is replaced;
+    /// anything else is appended up to the cap.
+    fn shelve(&mut self, loaded: LoadedEpub) -> u16 {
+        if let Some(built_in) = SHELF
+            .iter()
+            .position(|book| is_edition_of(book, &loaded.title, &loaded.author))
+        {
+            self.editions[built_in] = Some(loaded);
+            return built_in as u16;
+        }
         let custom_idx = if let Some(existing) = self
             .epubs
             .iter()
@@ -134,8 +139,18 @@ impl WebEmulator {
             self.epubs.push(loaded);
             self.epubs.len() - 1
         };
+        (SHELF.len() + custom_idx) as u16
+    }
 
-        let book_index = (SHELF.len() + custom_idx) as u16;
+    /// Parse a dropped `.epub` byte slice and mount it onto the virtual shelf
+    /// without changing the active view, book, chapter, or page.
+    fn mount_epub(&mut self, bytes: Vec<u8>) -> Result<u16, String> {
+        self.last_epub_error.clear();
+        let loaded = LoadedEpub::from_bytes(bytes)?;
+        self.last_epub_title = loaded.title.clone();
+        self.last_epub_author = loaded.author.clone();
+
+        let book_index = self.shelve(loaded);
         if self.store_book == Some(book_index) {
             self.store = None;
             self.store_book = None;
@@ -163,24 +178,7 @@ impl WebEmulator {
         self.last_epub_title = loaded.title.clone();
         self.last_epub_author = loaded.author.clone();
 
-        // Replace an existing dropped book with the same title/author, or append up to cap.
-        let custom_idx = if let Some(existing) = self
-            .epubs
-            .iter()
-            .position(|e| e.title == loaded.title && e.author == loaded.author)
-        {
-            self.epubs[existing] = loaded;
-            existing
-        } else if self.epubs.len() >= MAX_DROPPED_EPUBS {
-            let last = self.epubs.len() - 1;
-            self.epubs[last] = loaded;
-            last
-        } else {
-            self.epubs.push(loaded);
-            self.epubs.len() - 1
-        };
-
-        let book_index = (SHELF.len() + custom_idx) as u16;
+        let book_index = self.shelve(loaded);
 
         // Cancel any pending async open ops from an earlier button press.
         self.ops
@@ -374,14 +372,12 @@ impl WebEmulator {
         let settings = self.state.type_settings();
         let portrait = app_core::is_portrait(self.state.orientation);
         let idx = usize::from(book_index);
-        if idx >= SHELF.len() {
-            if let Some(epub) = self.epubs.get_mut(idx - SHELF.len()) {
-                if let Ok(store) = epub.build_store(settings, portrait) {
-                    self.store = Some(store);
-                    self.store_book = Some(book_index);
-                    self.load_status = LoadStatus::Ready;
-                    return;
-                }
+        if let Some(epub) = epub_at(&mut self.editions, &mut self.epubs, idx) {
+            if let Ok(store) = epub.build_store(settings, portrait) {
+                self.store = Some(store);
+                self.store_book = Some(book_index);
+                self.load_status = LoadStatus::Ready;
+                return;
             }
         }
         let source = &SHELF[idx % SHELF.len()];
@@ -523,10 +519,10 @@ impl WebEmulator {
         let book_index = ReaderSource::from_book_id(request.book_id)
             .sd_index()
             .unwrap_or(0);
-        let (title, author) = book_meta_of(&self.epubs, book_index);
+        let (title, author) = book_meta_of(&self.editions, &self.epubs, book_index);
         let mut entries: Vec<&str> = Vec::with_capacity(self.shelf_len());
-        for book in SHELF {
-            entries.push(book.title);
+        for (book, edition) in SHELF.iter().zip(&self.editions) {
+            entries.push(edition.as_ref().map_or(book.title, |e| e.title.as_str()));
         }
         for epub in &self.epubs {
             entries.push(epub.title.as_str());
@@ -589,26 +585,17 @@ impl WebEmulator {
             .sd_index()
             .unwrap_or(0);
         if !self.store_ready_for(book_index) {
-            let (title, author) = book_meta_of(&self.epubs, book_index);
+            let (title, author) = book_meta_of(&self.editions, &self.epubs, book_index);
             ui::reading::draw_reading_bookplate(&mut self.fb, title, author);
             return;
         }
         let store = self.store.as_ref().unwrap();
         let page = store.page(request.page);
         let idx = usize::from(book_index);
-        if idx >= SHELF.len() {
-            if let Some(epub) = self.epubs.get_mut(idx - SHELF.len()) {
-                ui::reading::draw_reading_page_body(&mut self.fb, store, page, |fb, image| {
-                    epub.draw_image(fb, image)
-                });
-            } else {
-                ui::reading::draw_reading_page_body(
-                    &mut self.fb,
-                    store,
-                    page,
-                    ui::reading::draw_image_placeholder,
-                );
-            }
+        if let Some(epub) = epub_at(&mut self.editions, &mut self.epubs, idx) {
+            ui::reading::draw_reading_page_body(&mut self.fb, store, page, |fb, image| {
+                epub.draw_image(fb, image)
+            });
         } else {
             ui::reading::draw_reading_page_body(
                 &mut self.fb,
@@ -647,16 +634,46 @@ impl WebEmulator {
     }
 }
 
-fn book_meta_of(epubs: &[LoadedEpub], book_index: u16) -> (&str, &str) {
-    let idx = usize::from(book_index);
-    if idx < SHELF.len() {
-        let src = &SHELF[idx];
-        (src.title, src.author)
-    } else if let Some(epub) = epubs.get(idx - SHELF.len()) {
-        (epub.title.as_str(), epub.author.as_str())
+/// The EPUB at a shelf index: an edition of a built-in book, or a dropped one.
+fn epub_at<'a>(
+    editions: &'a mut [Option<LoadedEpub>],
+    epubs: &'a mut [LoadedEpub],
+    idx: usize,
+) -> Option<&'a mut LoadedEpub> {
+    if idx < editions.len() {
+        editions[idx].as_mut()
     } else {
-        let src = &SHELF[0];
-        (src.title, src.author)
+        epubs.get_mut(idx - SHELF.len())
+    }
+}
+
+/// Whether an EPUB is the built-in `book`, perhaps with more after the title
+/// ("..., Illustrated").
+fn is_edition_of(book: &books::BookSource, title: &str, author: &str) -> bool {
+    let title = title.replace('\u{2019}', "'");
+    author == book.author
+        && title
+            .strip_prefix(book.title)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+fn book_meta_of<'a>(
+    editions: &'a [Option<LoadedEpub>],
+    epubs: &'a [LoadedEpub],
+    book_index: u16,
+) -> (&'a str, &'a str) {
+    let idx = usize::from(book_index);
+    let epub = if idx < SHELF.len() {
+        editions[idx].as_ref()
+    } else {
+        epubs.get(idx - SHELF.len())
+    };
+    match epub {
+        Some(epub) => (epub.title.as_str(), epub.author.as_str()),
+        None => {
+            let src = SHELF.get(idx).unwrap_or(&SHELF[0]);
+            (src.title, src.author)
+        }
     }
 }
 
@@ -1737,6 +1754,57 @@ mod tests {
     }
 
     #[test]
+    fn small_images_stay_in_their_sentence_and_drop_caps_open_theirs() {
+        let png: &[u8] = include_bytes!("../../../fixtures/images/inline-symbol.png");
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Inline</dc:title><dc:creator>A</dc:creator></metadata>
+  <manifest>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img" href="a.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let ch1 = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+    <p>First paragraph.</p>
+    <div class="figleft"><img src="a.png" alt="O"/></div>
+    <p>N a given line (<img src="a.png" alt="line"/>), describe a triangle.</p>
+    <p><img src="a.png" alt="Alone"/></p>
+    <div class="figleft"><img src="a.png" alt="T"/></div>
+    <h2>Heading</h2>
+  </body></html>"#;
+        let mut emu = WebEmulator::boot();
+        emu.load_epub(make_stored_zip(&[
+            ("META-INF/container.xml", container),
+            ("content.opf", opf),
+            ("c1.xhtml", ch1),
+            ("a.png", png),
+        ]))
+        .expect("load epub");
+        let store = emu.store.as_ref().unwrap();
+        let at = (0..store.block_count())
+            .find(|&i| store.block_text(i).contains("given"))
+            .expect("the sentence");
+        let line = store.block(at).unwrap();
+        assert!(line.has_inline_images() && !line.is_image());
+        assert_eq!(ui::reading::block_first_line_indent(store, at), 0);
+        // The initial starts its word and the image its bracket.
+        let text = store.block_text(at);
+        assert!(text.starts_with(proto::image::token::IMAGE_TOKEN_MARK));
+        assert!(text[proto::image::token::INLINE_IMAGE_TOKEN_BYTES..].starts_with("N a"));
+        assert!(text.contains("(\u{FFFC}"));
+        // One alone in its paragraph is a block, and so is an initial no word follows.
+        let blocks = (0..store.block_count())
+            .filter(|&i| store.block(i).unwrap().is_image())
+            .count();
+        assert_eq!(blocks, 2);
+    }
+
+    #[test]
     fn mount_epub_preserves_view_book_and_page_across_restore() {
         let make_book = |title: &str, paras: usize| {
             let container = br#"<?xml version="1.0"?>
@@ -1790,6 +1858,39 @@ mod tests {
         assert_eq!(emu.state.book_id, ReaderSource::sd(idx2).book_id());
         assert_eq!(emu.state.page, 2);
         assert_eq!(emu.shelf_len(), SHELF.len() + 2);
+    }
+
+    #[test]
+    fn an_edition_takes_the_built_in_books_place() {
+        let book = &SHELF[0];
+        for (title, same) in [
+            (book.title, true),
+            ("Alice in Wonderland, Illustrated", true),
+            ("Alice in Wonderlands", false),
+            ("Alice", false),
+        ] {
+            assert_eq!(is_edition_of(book, title, book.author), same, "{title}");
+        }
+        assert!(!is_edition_of(book, book.title, "Someone Else"));
+
+        let opf = format!(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>{}, Illustrated</dc:title><dc:creator>{}</dc:creator></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+            book.title, book.author
+        );
+        let bytes = make_stored_zip(&[
+            ("META-INF/container.xml", br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="b.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#),
+            ("b.opf", opf.as_bytes()),
+            ("c.xhtml", b"<html><body><h1>One</h1><p>Down the rabbit-hole.</p></body></html>"),
+        ]);
+        let mut emu = WebEmulator::boot();
+        assert_eq!(emu.mount_epub(bytes), Ok(0));
+        assert_eq!(emu.shelf_len(), SHELF.len());
+        assert_eq!(
+            book_meta_of(&emu.editions, &emu.epubs, 0).0,
+            "Alice in Wonderland, Illustrated"
+        );
+        emu.hydrate_book_metadata(0);
+        assert_eq!(emu.store.as_ref().unwrap().chapters.len(), 1);
     }
 
     #[test]

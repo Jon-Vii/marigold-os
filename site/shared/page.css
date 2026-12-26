@@ -1,0 +1,23 @@
+/* What the four painted and printed pages share: reset, buttons, install block. */
+* { box-sizing: border-box; min-width: 0; }
+html { scroll-behavior: smooth; overflow-x: clip; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--ground); color: var(--ink); overflow-x: clip; }
+h1, h2, p { margin: 0; text-wrap: balance; }
+img { display: block; }
+a { color: inherit; text-underline-offset: .22em; text-decoration-thickness: 1px; } a:hover { text-decoration-thickness: 2px; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid currentColor; outline-offset: 4px; }
+nav { display: flex; align-items: center; gap: 28px; padding: 20px clamp(20px, 3.4vw, 48px); position: relative; z-index: 3; }
+nav a { text-decoration: none; padding: 10px 0; } nav a:hover { text-decoration: underline; } nav a:first-child { margin-right: auto; font-weight: 600; }
+.go { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 26px; }
+.btn { display: inline-flex; align-items: center; min-height: 52px; padding: 0 26px; border-radius: 6px; background: var(--btn, var(--ink)); color: var(--on-btn, var(--ground)); font-weight: 600; text-decoration: none; }
+.btn:hover { text-decoration: underline; }
+.link { background: none; border: 0; padding: 14px 0; cursor: pointer; text-decoration: underline; text-underline-offset: .22em; text-decoration-thickness: 1px; }
+[data-note] { flex-basis: 100%; }
+.pick { display: flex; gap: 26px; } .pick button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 0; cursor: pointer; }
+.pick [aria-pressed=true] { border-color: currentColor; font-weight: 600; }
+.device { --key: #e6e2da; filter: drop-shadow(0 2px 2px #3a1a0a40) drop-shadow(0 22px 22px #3a1a0a50); }
+.art { position: absolute; height: auto; pointer-events: none; user-select: none; max-width: none; }
+.sheet { border-radius: 3px; }
+@media (max-width: 480px) { nav { gap: 20px; } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before, *::after { animation: none !important; transition: none !important; } }

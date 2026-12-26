@@ -1187,20 +1187,22 @@ cargo run --manifest-path tools/emulator/Cargo.toml --target aarch64-apple-darwi
 ## Web emulator
 
 `tools/web-emulator` compiles the shared crates (`app-core`, `ui`, `display`,
-`proto`) to `wasm32-unknown-unknown` for both X4 (`web/x4_web_emulator.wasm`)
-and X3 (`--features device-x3`, `web/x3_web_emulator.wasm`) behind a small raw
-C ABI (no wasm-bindgen). `web/index.html` is a single self-contained page. It
-hosts the framebuffer on a canvas inside a switchable X4/X3 device mockup,
-feeds key presses and a monotonic clock in, and simulates e-ink refresh
+`proto`) to `wasm32-unknown-unknown` for the X4 and (`--features device-x3`)
+the X3, behind a small raw C ABI (no wasm-bindgen). The project's site,
+`site/`, runs it: `site/shared/reader.js` puts the framebuffer on a drawn
+reader, feeds key presses and a monotonic clock in, and simulates e-ink refresh
 behavior: fast updates redraw with ghosting only, fast-clean flickers once, and
 full runs inversion passes. Reading progress persists in localStorage through
 the same `PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses.
+`site/fonts.html` is the Font Studio, on the same module.
+[`site/README.md`](../site/README.md) covers the pages, their books, and
+running them locally.
 
 Anything the shared crates render tracks firmware changes automatically. The
 firmware shell (`fw/`) isn't compiled, so the wasm crate carries stand-ins plus
 browser-side companion tools:
 
-- a virtual SD shelf: eight public-domain books (`SHELF` in
+- a virtual SD shelf: three public-domain books (`SHELF` in
   `tools/web-emulator/src/books.rs`), plus a drag-and-drop real EPUB loader
   (`tools/web-emulator/src/epub_loader.rs`) supporting ZIP/OPF/CSS/TOC and
   Atkinson-dithered inline images, paginated with the real `ui::reading` walk
@@ -1214,24 +1216,17 @@ browser-side companion tools:
   own book metadata and storage readiness, and holds the bookplate until the
   loaded typography and page box match the current reader state.
 
-Build and deploy:
-
-```sh
-cargo build --manifest-path tools/web-emulator/Cargo.toml --target wasm32-unknown-unknown --release
-cp tools/web-emulator/target/wasm32-unknown-unknown/release/x4_web_emulator.wasm web/
-cargo build --manifest-path tools/web-emulator/Cargo.toml --target wasm32-unknown-unknown --release --features device-x3
-cp tools/web-emulator/target/wasm32-unknown-unknown/release/x4_web_emulator.wasm web/x3_web_emulator.wasm
-python3 -m http.server -d web   # local check
-```
-
-`.github/workflows/pages.yml` runs the same build, checks the X4 and X3 golden
-frames, verifies the web flasher's app-only install contract
-(`tools/verify_web_flasher.sh`), and publishes `web/` to GitHub Pages. It runs
-on every push to main that touches `web/`, the wasm crate, shared crates, or
-scenario fixtures. A tagged release dispatches the Pages workflow with its
-tag, and the workflow copies that release's flash images into the Pages
-artifact so the ESP web flasher can fetch same-origin firmware. The built
-`.wasm` and release images are gitignored; only sources are committed.
+`tools/build_site.sh OUT_DIR` builds both modules and assembles the site with a
+release's firmware, writing its version and image sizes into the page.
+`.github/workflows/pages.yml` runs it, after checking the X4 and X3 golden
+frames, and publishes the result to GitHub Pages. The script ends by verifying
+the web flasher's app-only install contract (`tools/verify_web_flasher.sh`).
+The workflow runs on every push to main that touches `site/`, `web/`, the wasm
+crate, shared crates, or scenario fixtures. A tagged release dispatches it with
+its tag, so the ESP web flasher fetches that release's images from the same
+origin. The built `.wasm` and release images are gitignored; only sources are
+committed. `web/` holds the flasher's vendored code and manifests, which
+`site/` links to, and the previous site.
 
 ## Reader app model
 

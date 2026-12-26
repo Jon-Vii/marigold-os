@@ -16,9 +16,9 @@ pub struct BookSource {
     pub text: &'static str,
 }
 
-pub const SHELF: [BookSource; 8] = [
+pub const SHELF: [BookSource; 3] = [
     BookSource {
-        title: "Alice's Adventures in Wonderland",
+        title: "Alice in Wonderland",
         author: "Lewis Carroll",
         text: include_str!("../books/alice.txt"),
     },
@@ -28,34 +28,9 @@ pub const SHELF: [BookSource; 8] = [
         text: include_str!("../books/carol.txt"),
     },
     BookSource {
-        title: "Aesop's Fables",
-        author: "Townsend translation",
-        text: include_str!("../books/aesop.txt"),
-    },
-    BookSource {
-        title: "The Gods of Pegana",
-        author: "Lord Dunsany",
-        text: include_str!("../books/pegana.txt"),
-    },
-    BookSource {
         title: "The Time Machine",
         author: "H. G. Wells",
         text: include_str!("../books/timemachine.txt"),
-    },
-    BookSource {
-        title: "The War of the Worlds",
-        author: "H. G. Wells",
-        text: include_str!("../books/warworlds.txt"),
-    },
-    BookSource {
-        title: "A Princess of Mars",
-        author: "Edgar Rice Burroughs",
-        text: include_str!("../books/mars.txt"),
-    },
-    BookSource {
-        title: "Last and First Men",
-        author: "Olaf Stapledon",
-        text: include_str!("../books/lastmen.txt"),
     },
 ];
 

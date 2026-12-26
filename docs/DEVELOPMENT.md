@@ -52,7 +52,7 @@ tools/cargo.sh run --manifest-path tools/emulator/Cargo.toml --target <host> --n
 tools/cargo.sh run --manifest-path tools/emulator/Cargo.toml --target <host> --no-default-features --features device-x3 -- --scenario fixtures/scenarios --check fixtures/golden
 tools/cargo.sh test --manifest-path tools/web-emulator/Cargo.toml --target <host>
 python3 -m unittest discover -s tools/bench -p 'test_*.py'
-tools/verify_web_flasher.sh web --safety-only
+tools/verify_web_flasher.sh site --safety-only
 ```
 
 Firmware (`riscv32imc-unknown-none-elf`, release):

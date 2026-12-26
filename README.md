@@ -7,7 +7,7 @@ MarigoldOS is a lightweight, open-source firmware for the Xteink X4 and X3 e-rea
 [![Architecture](https://img.shields.io/badge/Architecture-2b2b2b?style=flat)](docs/ARCHITECTURE.md)
 [![Development](https://img.shields.io/badge/Development-2b2b2b?style=flat)](docs/DEVELOPMENT.md)
 
-![The MarigoldOS site showing the browser emulator home menu with Alice's Adventures in Wonderland selected](docs/home.png)
+![The MarigoldOS site: a white Xteink X4 among marigolds, running the firmware](docs/home.png)
 
 If you'd like to explore the OS without flashing a device,
 [try the emulator](https://jon-vii.github.io/marigold-os/) in your browser. It
