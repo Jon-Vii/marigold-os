@@ -46,8 +46,8 @@ h1 { font-size: clamp(80px, 9.2vw, 176px); white-space: nowrap; margin-left: -.0
 .pane .glass { cursor: zoom-in; } .pane .device:not(.portrait) { --L: min(var(--max), 43vw); }
 
 main > section { padding: clamp(80px, 9vw, 150px) var(--pad); }
-.features { display: grid; gap: clamp(36px, 5vw, 72px); } .features > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px clamp(28px, 5vw, 80px); }
-h3 { margin: 0 0 14px; font-size: 21px; font-weight: 700; } .features ul { margin: 0; padding: 0; list-style: none; font-size: 21px; line-height: 1.35; } .features li { padding: 9px 0; }
+.features { display: grid; gap: clamp(36px, 5vw, 72px); } .features > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(44px, 5vw, 76px) clamp(40px, 8vw, 130px); }
+h3 { margin: 0 0 14px; font-size: 21px; font-weight: 700; } .features ul { margin: 0; padding: 0; list-style: none; font-size: 21px; line-height: 1.35; } .features li { padding: 7px 0; } .features code { font: inherit; } .features dl { margin: 0 0 14px; font-size: 21px; max-width: 420px; } .features dl div { display: flex; align-items: baseline; padding: 7px 0; } .features dt { flex: 1; display: flex; align-items: baseline; } .features dt::after { content: ""; flex: 1; margin: 0 12px; border-bottom: 2px dotted currentColor; opacity: .45; } .features dd { margin: 0; font-weight: 700; } .features .fine { max-width: 420px; }
 .install { background: var(--pale); display: grid; gap: 30px; justify-items: start; padding-bottom: clamp(80px, 9vw, 150px) !important; } main .install h2 { font-size: clamp(62px, 11vw, 190px); }
 .facts { display: flex; flex-wrap: wrap; gap: 6px 34px; margin: 0; } .facts .k { margin-right: .5em; }
 .ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 48px clamp(40px, 8vw, 130px); width: 100%; margin-top: 14px; } .ways > div { display: grid; gap: 18px; justify-items: start; align-content: start; } .ways h3 { margin: 0; font-size: 30px; letter-spacing: -.02em; }
@@ -68,7 +68,7 @@ h3 { margin: 0 0 14px; font-size: 21px; font-weight: 700; } .features ul { margi
   .scene .rows { display: grid; grid-template-columns: 1fr 1fr; gap: 0 26px; } .scene .rows button { flex-direction: column; align-items: flex-start; gap: 0; font-size: 16px; line-height: 1.3; min-height: 48px; padding: 4px 0; } .scene .rows span { display: none; } .scene .rows i { font-size: 18px; }
   .leaf { height: 25svh; } #wifi > div { grid-template-columns: minmax(0, 1fr); padding: 14px var(--pad) 24px !important; } #wifi h2 { align-self: auto; } #wifi .phone { display: none; }
   .prints { width: auto; max-width: 330px; padding-top: 14px; } .prints img { max-height: 24svh; width: auto; max-width: 100%; margin: auto; }
-  .features li { padding: 6px 0; } .features > div { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); } .open { padding-bottom: 400px !important; }
+  .features li { padding: 6px 0; } .features > div { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); } .open { padding-bottom: 400px !important; }
 }
 @media (max-width: 1000px) and (max-height: 700px) { .scene > div { padding-top: 6px !important; gap: 8px; } .scene .rows button { min-height: 44px; padding: 1px 0; } }
 @media (max-width: 760px) { .ways { grid-template-columns: minmax(0, 1fr); } .rows a { font-size: 18px; } }
@@ -111,9 +111,10 @@ h3 { margin: 0 0 14px; font-size: 21px; font-weight: 700; } .features ul { margi
 <section class="features" id="features">
   <h2>Features</h2>
   <div>
-    <section><h3>Reading</h3><ul><li>EPUB 2 and 3</li><li>Each book’s own styling</li><li>Hanging punctuation</li><li>No widows or orphans</li><li>Contents pages</li><li>PNG and JPEG pictures</li><li><a href="fonts.html">Your own typefaces</a></li></ul></section>
-    <section><h3>Library</h3><ul><li>Recent books first</li><li>Room for large collections</li><li>Pages kept on the card, so books reopen quickly</li><li>Uploads at marigold.local</li><li>Its own hotspot, without a router</li></ul></section>
-    <section><h3>Device</h3><ul><li>Xteink X4 and X3</li><li>Portrait and landscape</li><li>Swappable front buttons</li><li><a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/FLASHING.md#in-app-update-the-recovery-net">Updates from the SD card</a></li></ul></section>
+    <section><h3>Typesetting</h3><ul><li>Knuth–Plass repair for loose lines</li><li>TeX hyphenation, for books in English</li><li>Kerning and hanging punctuation</li><li>Widow and orphan control</li><li>Literata, Merriweather or <a href="fonts.html">your own typeface</a></li></ul></section>
+    <section><h3>Books</h3><ul><li>EPUB 2 and 3, with the book’s own CSS</li><li>PNG, and baseline or progressive JPEG</li><li>Tone mapping and Atkinson dithering</li><li>Chapters of any length, streamed from the card</li><li>Laid out once, then cached on the card</li></ul></section>
+    <section><h3>Speed</h3><dl><div><dt>Page turn</dt><dd>0.32 s</dd></div><div><dt>Wake from sleep</dt><dd>1.5 s</dd></div><div><dt>Laying out a page</dt><dd>0.05 s</dd></div></dl><p class="fine">Measured on an X4 at room temperature. The next page is drawn before you ask for it. <a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/ARCHITECTURE.md#performance">More numbers</a></p></section>
+    <section><h3>System</h3><ul><li>Rust, <code>no_std</code>, on Embassy</li><li>400 KB of RAM, and no heap while reading</li><li>Light sleep between page turns on the X4</li><li><a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/FLASHING.md#in-app-update-the-recovery-net">Updates from the SD card</a>, checked by SHA-256</li><li>The same code runs the reader on this page</li></ul></section>
   </div>
 </section>
 <section class="install" id="install">
