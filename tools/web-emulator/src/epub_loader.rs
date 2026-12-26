@@ -13,7 +13,7 @@ use display::font::{style_marker_code, FontStyle, TypeSettings, STYLE_MARKER};
 use proto::book::BookId;
 use proto::cache::BlockRecord;
 use proto::epub::{
-    for_each_stylesheet_href, image_alt_text, load_epub_package, parse_css,
+    alt_is_initial, for_each_stylesheet_href, image_alt_text, load_epub_package, parse_css,
     parse_epub2_ncx_to_sink, parse_epub3_nav_to_sink, strip_fragment, xhtml_blocks_to_sink,
     CssRules, EpubTocSink, TocError, Token, XhtmlBlockSink, XhtmlError, XmlCursor, ZipArchive,
     ZipInflateScratch, CSS_SCRATCH_BYTES,
@@ -23,13 +23,17 @@ use proto::image::dither::Ditherer;
 use proto::image::jpeg::{probe as probe_jpeg, JpegDecoder};
 use proto::image::path::resolve_image_path;
 use proto::image::png::{probe as probe_png, PngDecoder};
-use proto::image::token::encode_image_token;
+use proto::image::token::{
+    encode_image_token, encode_inline_image_token, inline_image_tokens, InlineImageToken,
+    IMAGE_TOKEN_MARK, INLINE_IMAGE_TOKEN_BYTES,
+};
 use proto::image::{LumaSink, SinkError};
 use proto::text::{TextAlign, TextRole};
 use ui::reading::{
-    draw_image_placeholder, effective_align, fit_image, is_scene_break_text, paragraph_indent,
-    styled_text_ink_width, suppresses_following_indent, word_space_width, PageBox, ReaderImage,
-    MAX_HYPHEN_RUN, READER_WRAP_SAFETY,
+    draw_image_placeholder, effective_align, fit_image, fit_inline_image, fits_inline,
+    inline_line_ink_width, is_scene_break_text, justify_extra, justify_inline_extra,
+    paragraph_indent, styled_text_ink_width, suppresses_following_indent, word_space_width,
+    PageBox, ReaderImage, MAX_HYPHEN_RUN, READER_WRAP_SAFETY,
 };
 
 use crate::books::{Block, BookStore, Chapter, MAX_BOOK_BLOCKS};
@@ -570,6 +574,18 @@ fn strip_style_markers(text: &str) -> String {
 struct StyledSpan {
     style: FontStyle,
     text: String,
+    /// An image between the runs of text around it; `text` is then empty.
+    image: Option<SpanImage>,
+}
+
+/// An image in an open paragraph: inside its line when the paragraph has
+/// text, or the block it is alone (`fw::block_sink`).
+#[derive(Clone)]
+struct SpanImage {
+    token: InlineImageToken,
+    block: (u16, u16),
+    alt: Option<String>,
+    drop_cap: bool,
 }
 
 struct EpubBlockSink<'a> {
@@ -587,6 +603,8 @@ struct EpubBlockSink<'a> {
     para_align: TextAlign,
     para_no_indent: bool,
     para_spans: Vec<StyledSpan>,
+    /// A drop cap floated in a block of its own, for the next paragraph.
+    carried: Option<SpanImage>,
 }
 
 impl<'a> EpubBlockSink<'a> {
@@ -614,11 +632,79 @@ impl<'a> EpubBlockSink<'a> {
             para_align: TextAlign::Justify,
             para_no_indent: false,
             para_spans: Vec::new(),
+            carried: None,
         }
     }
 
     fn finish_chapter(&mut self) {
         self.flush_paragraph();
+        self.commit_carried();
+    }
+
+    /// A drop cap no word follows is the block it would be alone.
+    fn commit_carried(&mut self) {
+        if let Some(image) = self.carried.take() {
+            self.push_span_image_block(&image);
+        }
+    }
+
+    fn push_span_image_block(&mut self, image: &SpanImage) {
+        let (width, height) = image.block;
+        self.push_image_block(image.token.slot, width, height, image.alt.as_deref());
+    }
+
+    fn paragraph_has_text(&self) -> bool {
+        self.para_spans
+            .iter()
+            .any(|span| has_visible_text(&span.text))
+    }
+
+    fn push_paragraph_image(
+        &mut self,
+        src: &str,
+        alt: Option<&str>,
+        floated: bool,
+    ) -> Result<(), XhtmlError> {
+        let Some((slot, block)) = self.probe_image(src) else {
+            if !self.paragraph_has_text() {
+                self.flush_paragraph();
+                self.commit_carried();
+                return proto::epub::push_image_placeholder(self, alt);
+            }
+            // Its alt text stands in the line, in italics.
+            let mut buf = [0u8; 160];
+            let n = image_alt_text(alt, &mut buf);
+            self.para_spans.push(StyledSpan {
+                style: FontStyle::Italic,
+                text: std::str::from_utf8(&buf[..n]).unwrap_or("").to_string(),
+                image: None,
+            });
+            return Ok(());
+        };
+        self.commit_carried();
+        let entry = &self.image_slots[usize::from(slot)];
+        if !fits_inline(entry.src_w, entry.src_h) {
+            self.flush_paragraph();
+            self.push_image_block(slot, block.0, block.1, alt);
+            return Ok(());
+        }
+        let (width, height) = fit_inline_image(self.page_box.frame_box(), entry.src_w, entry.src_h);
+        let drop_cap = floated && self.para_spans.is_empty() && alt.is_some_and(alt_is_initial);
+        self.para_spans.push(StyledSpan {
+            style: FontStyle::Regular,
+            text: String::new(),
+            image: Some(SpanImage {
+                token: InlineImageToken {
+                    slot,
+                    width,
+                    height,
+                },
+                block,
+                alt: alt.map(str::to_string),
+                drop_cap,
+            }),
+        });
+        Ok(())
     }
 
     fn probe_image(&mut self, src: &str) -> Option<(u16, (u16, u16))> {
@@ -667,7 +753,6 @@ impl<'a> EpubBlockSink<'a> {
     }
 
     fn push_image_block(&mut self, slot: u16, width: u16, height: u16, alt: Option<&str>) {
-        self.flush_paragraph();
         let mut alt_buf = [0u8; 160];
         let alt_clean = alt.map(|a| {
             let n = image_alt_text(Some(a), &mut alt_buf);
@@ -710,7 +795,16 @@ impl<'a> EpubBlockSink<'a> {
             plain.push_str(&s.text);
         }
         let trimmed_plain = plain.trim();
-        if trimmed_plain.is_empty() {
+        if !has_visible_text(trimmed_plain) {
+            // Images with no text beside them are blocks, but a lone drop cap
+            // waits for the paragraph it opens.
+            let mut images: Vec<SpanImage> = spans.into_iter().filter_map(|s| s.image).collect();
+            if images.len() == 1 && images[0].drop_cap {
+                self.carried = images.pop();
+            }
+            for image in &images {
+                self.push_span_image_block(image);
+            }
             return;
         }
         if is_scene_break_text(trimmed_plain) {
@@ -760,6 +854,9 @@ impl<'a> EpubBlockSink<'a> {
                 break;
             }
             let is_last = idx + 1 == line_count;
+            let tallest = inline_image_tokens(&line_text)
+                .map(|token| token.height)
+                .max();
             self.blocks.push(Block {
                 record: BlockRecord {
                     text_offset: 0,
@@ -768,7 +865,7 @@ impl<'a> EpubBlockSink<'a> {
                     role,
                     style: to_proto_style(open_style),
                     align,
-                    image_height: 0,
+                    image_height: tallest.map_or(0, BlockRecord::inline_image_field),
                 },
                 text: line_text,
                 style: open_style,
@@ -802,7 +899,29 @@ impl XhtmlBlockSink for EpubBlockSink<'_> {
         no_indent: bool,
     ) -> Result<(), XhtmlError> {
         let display_style = map_style(style, role);
-        if self.para_spans.is_empty() {
+        // The mark names an image in a line; a book's own never does.
+        let mut text = text.replace(IMAGE_TOKEN_MARK, "");
+        let mut no_indent = no_indent;
+        if self.carried.is_some() && has_visible_text(&text) {
+            // The first letter of the word after it, or no drop cap at all.
+            let opens = role == TextRole::Body
+                && align != TextAlign::Center
+                && !is_scene_break_text(text.trim())
+                && text.trim_start().starts_with(char::is_alphabetic);
+            if opens {
+                self.para_spans.clear();
+                self.para_spans.push(StyledSpan {
+                    style: display_style,
+                    text: String::new(),
+                    image: self.carried.take(),
+                });
+                text = text.trim_start().to_string();
+                no_indent = true;
+            } else {
+                self.commit_carried();
+            }
+        }
+        if !self.paragraph_has_text() {
             self.para_role = role;
             self.para_align = align;
             self.para_no_indent = no_indent;
@@ -815,7 +934,8 @@ impl XhtmlBlockSink for EpubBlockSink<'_> {
         if !text.is_empty() {
             self.para_spans.push(StyledSpan {
                 style: display_style,
-                text: text.to_string(),
+                text,
+                image: None,
             });
         }
         if paragraph_end {
@@ -825,17 +945,21 @@ impl XhtmlBlockSink for EpubBlockSink<'_> {
     }
 
     fn push_image(&mut self, src: &str, alt: Option<&str>) -> Result<(), XhtmlError> {
-        if let Some((slot, (w, h))) = self.probe_image(src) {
-            self.push_image_block(slot, w, h, alt);
-            Ok(())
-        } else {
-            self.flush_paragraph();
-            proto::epub::push_image_placeholder(self, alt)
-        }
+        self.push_paragraph_image(src, alt, false)
+    }
+
+    fn push_floated_image(&mut self, src: &str, alt: Option<&str>) -> Result<(), XhtmlError> {
+        self.push_paragraph_image(src, alt, true)
+    }
+
+    fn wants_inline_images(&self) -> bool {
+        true
     }
 
     fn push_svg_image(&mut self, href: &str) -> Result<(), XhtmlError> {
         if let Some((slot, (w, h))) = self.probe_image(href) {
+            self.flush_paragraph();
+            self.commit_carried();
             self.push_image_block(slot, w, h, None);
         }
         Ok(())
@@ -844,6 +968,12 @@ impl XhtmlBlockSink for EpubBlockSink<'_> {
     fn wants_svg_images(&self) -> bool {
         true
     }
+}
+
+/// Whether a run holds anything but whitespace, so that an image in the same
+/// paragraph goes inside its line.
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_whitespace())
 }
 
 fn map_style(style: proto::text::FontStyle, role: TextRole) -> FontStyle {
@@ -886,6 +1016,8 @@ struct Atom {
     is_hyphen_break: bool,
     /// Width of `-` in closing_style if `trailing_hyphen`.
     hyphen_width: i16,
+    /// Holds an inline image, so its line justifies by those rules.
+    has_image: bool,
 }
 
 fn tokenize_paragraph(
@@ -899,14 +1031,27 @@ fn tokenize_paragraph(
     // Group contiguous non-ASCII-whitespace characters across adjacent inline
     // style spans into whole words so `<i>foo</i>,` and U+00A0 (`&nbsp;`)
     // stay glued, matching `fw/src/block_sink.rs`.
+    // An image is a piece of the word it touches: its token, whole.
     struct WordPiece {
         style: FontStyle,
         text: String,
+        image: bool,
     }
     let mut words: Vec<Vec<WordPiece>> = Vec::new();
     let mut current_word: Vec<WordPiece> = Vec::new();
 
     for span in spans {
+        if let Some(image) = &span.image {
+            let mut token = [0u8; INLINE_IMAGE_TOKEN_BYTES];
+            // The style carries on past an image.
+            let style = current_word.last().map_or(span.style, |piece| piece.style);
+            current_word.push(WordPiece {
+                style,
+                text: encode_inline_image_token(image.token, &mut token).to_string(),
+                image: true,
+            });
+            continue;
+        }
         let mut piece = String::new();
         for ch in span.text.chars() {
             if ch.is_ascii_whitespace() {
@@ -914,6 +1059,7 @@ fn tokenize_paragraph(
                     current_word.push(WordPiece {
                         style: span.style,
                         text: core::mem::take(&mut piece),
+                        image: false,
                     });
                 }
                 if !current_word.is_empty() {
@@ -927,6 +1073,7 @@ fn tokenize_paragraph(
             current_word.push(WordPiece {
                 style: span.style,
                 text: piece,
+                image: false,
             });
         }
     }
@@ -944,7 +1091,7 @@ fn tokenize_paragraph(
         .max(32);
 
         // Single-style words can be split at hyphenation points for Knuth-Plass!
-        if allow_hyphenation && word.len() == 1 {
+        if allow_hyphenation && word.len() == 1 && !word[0].image {
             let style = word[0].style;
             let text = &word[0].text;
             let mut breaks = heapless::Vec::<WordBreak, MAX_WORD_BREAKS>::new();
@@ -981,6 +1128,7 @@ fn tokenize_paragraph(
                             trailing_hyphen: brk.hyphen,
                             is_hyphen_break: true,
                             hyphen_width: if brk.hyphen { hyph_w } else { 0 },
+                            has_image: false,
                         });
                     }
                     pos = brk.tail_start;
@@ -1010,6 +1158,7 @@ fn tokenize_paragraph(
                             trailing_hyphen: false,
                             is_hyphen_break: false,
                             hyphen_width: 0,
+                            has_image: false,
                         });
                     }
                 }
@@ -1030,9 +1179,14 @@ fn tokenize_paragraph(
             }
             encoded.push_str(&part.text);
         }
-        let width = styled_text_ink_width(&encoded, settings, opening_style);
+        let has_image = word.iter().any(|piece| piece.image);
+        let width = if has_image {
+            inline_line_ink_width(&encoded, settings, opening_style)
+        } else {
+            styled_text_ink_width(&encoded, settings, opening_style)
+        };
         let space_before = word_space_width(settings, opening_style);
-        if width > chunk_limit {
+        if width > chunk_limit && !has_image {
             let slices: Vec<(FontStyle, &str)> =
                 word.iter().map(|p| (p.style, p.text.as_str())).collect();
             push_char_broken_atoms(
@@ -1055,6 +1209,7 @@ fn tokenize_paragraph(
                 trailing_hyphen: false,
                 is_hyphen_break: false,
                 hyphen_width: 0,
+                has_image,
             });
         }
     }
@@ -1123,10 +1278,18 @@ fn push_char_broken_atoms(
             // Allow breaking between character-split chunks so Knuth-Plass wraps cleanly.
             is_hyphen_break: if is_last { last_is_hyphen_break } else { true },
             hyphen_width: if is_last { last_hyphen_width } else { 0 },
+            has_image: false,
         });
         is_first = false;
     }
 }
+
+/// Added cost of a justified line the page leaves ragged; a justified one
+/// costs some 20,000 at the most its spaces may stretch.
+const RAGGED_PENALTY: i64 = 100_000;
+/// One under two thirds of the measure reads as a paragraph's end, so several
+/// ragged lines are better: the ratio of the firmware's demerits.
+const SHORT_PENALTY: i64 = 9 * RAGGED_PENALTY;
 
 fn break_paragraph_knuth_plass(
     spans: &[StyledSpan],
@@ -1171,6 +1334,7 @@ fn break_paragraph_knuth_plass(
 
         let mut width: i32 = 0;
         let mut gaps: usize = 0;
+        let mut has_image = false;
 
         for j in i..n {
             let atom = &atoms[j];
@@ -1181,6 +1345,7 @@ fn break_paragraph_knuth_plass(
                 }
             }
             width += i32::from(atom.width);
+            has_image |= atom.has_image;
 
             let line_w = width + i32::from(atom.hyphen_width);
             let is_last_line = j + 1 == n;
@@ -1215,7 +1380,23 @@ fn break_paragraph_knuth_plass(
             } else if justified {
                 let effective_gaps = gaps.max(1) as i64;
                 let per_gap = (slack as i64 * 10) / effective_gaps;
-                per_gap * per_gap + (slack as i64) * 2
+                let stretch = per_gap * per_gap + (slack as i64) * 2;
+                // A line too loose to stretch is drawn ragged: worse than any
+                // the page justifies, as `fw/src/line_window.rs` weighs it.
+                let space = word_space_width(settings, atoms[i].opening_style);
+                let right = line_limit + READER_WRAP_SAFETY;
+                let extra = if has_image {
+                    justify_inline_extra(0, line_w as i16, right, gaps)
+                } else {
+                    justify_extra(0, line_w as i16, right, gaps, space)
+                };
+                if slack * 3 > i32::from(line_limit) {
+                    stretch + SHORT_PENALTY
+                } else if slack > 0 && extra.is_none() {
+                    stretch + RAGGED_PENALTY
+                } else {
+                    stretch
+                }
             } else {
                 // Ragged-right / centered: gentle cubic slack penalty.
                 let s = (slack as i64) / 4;

@@ -1,0 +1,29 @@
+/* The shared body of Bloom and Daybreak: warm paper, two marigold inks, no black. */
+:root { --ground: #fff8ea; --ink: #5a2410; --mari: #ffaa24; --deep: #c44a0e; --pale: #ffe7b5; --paper: #fffaf0; --btn: #5a2410; --on-btn: #fff8ea; --pad: clamp(20px, 4vw, 64px); }
+body { font: 19px/1.5 Literata, Georgia, serif; }
+h1, h2 { font-weight: 700; letter-spacing: -.045em; line-height: .95; }
+nav { padding-inline: var(--pad); }
+.hidden { position: absolute; clip-path: inset(50%); }
+.device { --shell: var(--paper); --key: var(--paper); --key-side: var(--paper); --key-line: var(--ink); --shell-shadow: inset 0 0 0 2.5px var(--ink); --glass-shadow: 0 0 0 1.5px var(--ink); --key-shadow: inset 0 0 0 1.5px var(--ink); filter: drop-shadow(10px 10px 0 var(--mari)); }
+.device .edge { box-shadow: 0 0 0 1.5px var(--ink); }
+.glass { background: #fffaf0; } .glass canvas { mix-blend-mode: multiply; filter: brightness(1.07); opacity: .9; }
+.sheet { border-radius: 0; outline: 2px solid var(--ink); }
+.words button { background: none; border: 0; padding: 0; cursor: pointer; letter-spacing: -.02em; text-align: left; }
+.words button:hover { color: var(--deep); } .words [aria-current] { color: var(--deep); text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: .16em; }
+
+main > section { padding: clamp(80px, 10vw, 160px) var(--pad); } main h2 { font-size: clamp(42px, 6.2vw, 104px); }
+.set { background: var(--mari); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); gap: 48px clamp(40px, 9vw, 160px); align-items: center; }
+.rows { margin-top: clamp(28px, 4vw, 56px); max-width: 580px; } .rows button { display: flex; align-items: baseline; width: 100%; min-height: 50px; padding: 9px 0; border: 0; background: none; cursor: pointer; font-size: 21px; text-align: left; }
+.rows span { flex: 1; height: 1em; margin: 0 12px; background: radial-gradient(circle, currentColor .9px, #0000 1.2px) 0 85% / 7px 4px repeat-x; } .rows i { font-weight: 600; } .rows button:hover i { text-decoration: underline; }
+.set p { margin-top: 26px; font-size: 17px; }
+.ink { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px clamp(40px, 8vw, 130px); align-items: center; }
+.compare { position: relative; overflow: hidden; aspect-ratio: 440 / 418; outline: 2px solid var(--ink); background: #eeece2; --at: 50%; order: -1; }
+.compare canvas { position: absolute; width: 109.1%; height: auto; left: -4.55%; top: 0; margin-top: -17.4%; } .compare img { position: absolute; inset: 0; width: 100%; height: auto; clip-path: inset(0 calc(100% - var(--at)) 0 0); }
+.compare::after { content: ""; position: absolute; top: 0; bottom: 0; left: var(--at); width: 4px; margin-left: -2px; background: var(--mari); }
+.compare b { position: absolute; z-index: 1; top: 50%; left: var(--at); width: 46px; height: 46px; margin: -23px; border-radius: 50%; background: var(--mari); border: 2px solid var(--ink); } .compare b::before { content: "↔"; position: absolute; inset: 0; display: grid; place-items: center; font: 600 20px/1 system-ui; }
+.compare input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; z-index: 2; touch-action: pan-y; } .compare:focus-within { outline-width: 5px; }
+.ink p, .wifi p { margin-top: 22px; max-width: 22em; font-size: 21px; line-height: 1.45; }
+.wifi { background: var(--pale); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 360px); gap: 40px clamp(40px, 9vw, 160px); align-items: center; }
+.install { display: grid; gap: 26px; justify-items: start; } main .install h2 { font-size: clamp(62px, 12vw, 210px); }
+.fine { font-size: 17px; max-width: 35em; text-wrap: pretty; } footer { padding: 26px var(--pad) 44px; display: flex; flex-wrap: wrap; gap: 8px 28px; font-size: 16px; } footer p { flex: 1 1 340px; text-wrap: wrap; }
+@media (max-width: 820px) { .set, .ink, .wifi { grid-template-columns: minmax(0, 1fr); } .set .sheet, .wifi .sheet { max-width: 330px; } }

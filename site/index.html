@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MarigoldOS: open firmware for the Xteink X4 and X3</title>
+<meta name="description" content="Open firmware for the Xteink X4 and X3 e-readers. Try it in the page, then install it.">
+<meta name="theme-color" content="#ffaa24">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://jon-vii.github.io/marigold-os/">
+<meta property="og:title" content="MarigoldOS">
+<meta property="og:description" content="Open firmware for the Xteink X4 and X3">
+<meta property="og:image" content="https://jon-vii.github.io/marigold-os/share.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A white e-reader among orange marigolds, beside the name MarigoldOS">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="shared/marigold.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400..800;1,7..72,400..600&display=swap">
+<link rel="stylesheet" href="shared/device.css"><link rel="stylesheet" href="shared/page.css"><link rel="stylesheet" href="shared/marigold.css">
+<style>
+/* The reader stands still in its pane while the opening and the scenes go by. */
+.walk { --max: clamp(250px, 76svh, 740px); --side: clamp(40px, 9vw, 190px); --pane: 100svh; position: relative; isolation: isolate; display: grid; grid-template: var(--pane) auto / minmax(0, 1fr) auto; background: var(--ground); transition: background-color .8s; }
+.walk[data-scene=sleep] { background: var(--mari); }
+.bed { grid-area: 1 / 1 / 2 / -1; z-index: -1; position: relative; overflow: clip; background: var(--mari); }
+.bed::before { content: ""; position: absolute; width: 2300px; height: 1280px; left: calc(100% - var(--side) - var(--max) * .3 - 1500px); bottom: calc(var(--pane) / 2 - 580px); background: url(shared/art/paint/gold-ember.png); image-rendering: pixelated; }
+.walk nav { position: absolute; inset: 0 0 auto; justify-content: flex-end; } .walk nav a:first-child { margin: 0; font-weight: inherit; }
+.hero { grid-area: 1 / 1; padding: calc(72px + clamp(12px, 6svh, 90px)) 0 0 var(--pad); }
+.pane { grid-area: 1 / 2 / 3 / 3; position: sticky; top: 0; height: var(--pane); width: calc(var(--max) * .6); margin-right: var(--side); display: grid; grid-template: 100% / 100%; place-items: center; container-type: inline-size; }
+/* The reader lies over this column when sideways, and its keys must stay within reach. */
+.scenes { grid-area: 2 / 1; pointer-events: none; } .scene > div > * { pointer-events: auto; }
+h1 { font-size: clamp(80px, 9.2vw, 176px); white-space: nowrap; margin-left: -.04em; } .lead { font-size: clamp(22px, 2vw, 34px); line-height: 1.35; margin: clamp(24px, 3.4vw, 62px) 0 32px; }
+
+.scene { min-height: 100svh; } .scene > div { position: sticky; top: 0; min-height: 100svh; padding: 40px 0 40px var(--pad); display: grid; align-content: center; justify-items: start; gap: clamp(22px, 3vw, 44px); }
+.scene h2, main h2 { font-size: clamp(40px, 6.2vw, 104px); } .scene .rows { margin: 0; width: 100%; }
+#pictures { min-height: 230svh; } #sideways > div { padding-right: 9vw; }
+.prints { display: flex; gap: clamp(12px, 1.6vw, 24px); width: min(100%, 660px); } .prints button { flex: 1; padding: 0; border: 0; background: none; cursor: pointer; outline-offset: 5px; transition: translate .5s cubic-bezier(.3, .75, .15, 1); }
+.prints img { width: 100%; height: auto; } .prints [aria-pressed=true] { translate: 0 -14px; } .prints button::after { content: ""; display: block; height: 3px; margin-top: 12px; background: var(--ink); scale: 0 1; transition: scale .4s; } .prints [aria-pressed=true]::after { scale: 1; }
+
+.leaf { width: auto; height: min(62svh, 640px); max-width: 100%; object-fit: contain; }
+#wifi { min-height: 180svh; } #wifi > div { grid-template-columns: minmax(0, 1fr) auto; column-gap: clamp(28px, 4vw, 70px); padding-right: 5vw; } #wifi h2 { align-self: end; } #wifi .rows { align-self: start; } .ways2 i { text-transform: none !important; font-size: 24px; } .ways2 span { display: none; } .ways2 button { flex-direction: column; align-items: flex-start !important; margin-bottom: 10px; line-height: 1.35; } .ways2 [aria-pressed=true] { font-weight: 700; } .ways2 [aria-pressed=false]:not(:hover) { opacity: .62; }
+.phone { grid-area: 1 / 2 / 3 / 3; margin: 0; width: clamp(180px, 17vw, 270px); border: 3px solid var(--ink); border-radius: 30px; overflow: hidden; background: #fbfbf8; } .phone figcaption { padding: 15px 0 11px; font-size: 14px; text-align: center; border-bottom: 1px solid #5a241026; } .phone img { width: 100%; height: auto; }
+.device { opacity: 0; transition: opacity .3s; } .device.is-ready, .device.is-solid { opacity: 1; }
+.device:not(.is-solid) { filter: drop-shadow(10px 10px 0 var(--deep)); }
+.is-solid .shell, .is-solid .glass, .is-solid .keys, .is-solid .edge { background: none; box-shadow: none; } .device.is-solid { filter: none; } .is-solid .glass canvas { opacity: 0; } .is-solid .keys button + button, .is-solid .edge button + button { border-color: #0000; }
+.pane .glass { cursor: zoom-in; } .pane .device:not(.portrait) { --L: min(var(--max), 43vw); }
+
+main > section { padding: clamp(80px, 9vw, 150px) var(--pad); }
+.features { display: grid; gap: clamp(36px, 5vw, 72px); } .features > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(44px, 5vw, 76px) clamp(40px, 8vw, 130px); }
+h3 { margin: 0 0 14px; font-size: 21px; font-weight: 700; } .features ul { margin: 0; padding: 0; list-style: none; font-size: 21px; line-height: 1.35; } .features li { padding: 7px 0; } .features code { font: inherit; } .features dl { margin: 0; font-size: 21px; max-width: 420px; } .features dl div { display: flex; align-items: baseline; padding: 7px 0; } .features dt { flex: 1; display: flex; align-items: baseline; } .features dt::after { content: ""; flex: 1; margin: 0 12px; border-bottom: 2px dotted currentColor; opacity: .45; } .features dd { margin: 0; font-weight: 700; }
+.install { background: var(--pale); display: grid; gap: 30px; justify-items: start; padding-bottom: clamp(80px, 9vw, 150px) !important; } main .install h2 { font-size: clamp(62px, 11vw, 190px); }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 34px; margin: 0; } .facts .k { margin-right: .5em; }
+.ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 48px clamp(40px, 8vw, 130px); width: 100%; margin-top: 14px; } .ways > div { display: grid; gap: 18px; justify-items: start; align-content: start; } .ways h3 { margin: 0; font-size: 30px; letter-spacing: -.02em; }
+.ways ol { margin: 0; padding-left: 1.3em; } .ways li { padding: 4px 0 4px .3em; } .btn { border: 0; cursor: pointer; font-size: 19px; } [hidden] { display: none !important; }
+.open { display: grid; gap: clamp(28px, 4vw, 56px); padding-bottom: 440px !important; position: relative; } .open .rows { margin: 0; max-width: 760px; } .rows a { display: flex; align-items: baseline; min-height: 50px; padding: 9px 0; font-size: 21px; text-decoration: none; } .rows a:hover i { text-decoration: underline; } .rows a i { font-style: normal; }
+.close { position: absolute; inset: auto 0 0; height: 360px; background: url(shared/art/paint/ember-row.png) 50% 100% repeat-x; image-rendering: pixelated; }
+.scene .rows i { text-transform: capitalize; }
+
+@media (max-width: 1280px) { .hero .go { flex-direction: column; align-items: flex-start; } }
+@media (max-width: 1000px) {
+  /* Above the words instead of beside them. */
+  .walk { --pane: 61svh; --max: clamp(230px, 61svh - 56px, 660px); grid-template: auto var(--pane) auto / minmax(0, 1fr); }
+  .bed { grid-area: 1 / 1 / 3 / 2; } .bed::before { left: calc(50% - 1500px); mask-image: linear-gradient(#0000 25%, #000 45%); }
+  .hero { grid-area: 1 / 1; padding: 76px var(--pad) 0; } .hero .go { flex-direction: row; align-items: center; } h1 { font-size: clamp(40px, 15.4vw, 144px); } .lead { margin: clamp(16px, 4vw, 44px) 0 18px; font-size: clamp(18px, 4.9vw, 28px); }
+  .pane { grid-area: 2 / 1 / 4 / 2; width: auto; margin: 0 20px; } .scenes { grid-area: 3 / 1; } .pane .device:not(.portrait) { --L: min(var(--max), 100cqw); }
+  .scene > div { top: var(--pane); min-height: 0; padding: 14px var(--pad) 24px !important; gap: 14px; justify-items: center; text-align: center; } .scene h2 { font-size: clamp(34px, 9.4vw, 72px); } #pictures { min-height: 190svh; }
+  .is-live .scene > div { opacity: 0; transition: opacity .25s; } .is-live .scene.is-on > div { opacity: 1; }
+  .scene .rows { display: grid; grid-template-columns: 1fr 1fr; gap: 0 26px; } .scene .rows button { flex-direction: column; align-items: flex-start; gap: 0; font-size: 16px; line-height: 1.3; min-height: 48px; padding: 4px 0; } .scene .rows span { display: none; } .scene .rows i { font-size: 18px; }
+  .leaf { height: 25svh; } #wifi > div { grid-template-columns: minmax(0, 1fr); padding: 14px var(--pad) 24px !important; } #wifi h2 { align-self: auto; } #wifi .phone { display: none; }
+  .prints { width: auto; max-width: 330px; padding-top: 14px; } .prints img { max-height: 24svh; width: auto; max-width: 100%; margin: auto; }
+  .features li { padding: 6px 0; } .features > div { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); } .open { padding-bottom: 400px !important; }
+}
+@media (max-width: 1000px) and (max-height: 700px) { .scene > div { padding-top: 6px !important; gap: 8px; } .scene .rows button { min-height: 44px; padding: 1px 0; } }
+@media (max-width: 760px) { .ways { grid-template-columns: minmax(0, 1fr); } .rows a { font-size: 18px; } }
+@media (max-width: 480px) { .walk nav { justify-content: space-between; } }
+
+/* The reader in the middle of the page, when asked for. */
+.centre { position: fixed; inset: 0; z-index: 10; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow: hidden; outline: 0; }
+.centre::before { content: ""; position: absolute; inset: 0; background: var(--mari); opacity: 0; transition: opacity .5s; } .centre.is-open::before { opacity: .72; }
+.hero, .scenes, .walk nav { transition: opacity .35s; } .is-centred .hero, .is-centred .scenes, .is-centred .walk nav { opacity: 0; }
+.seat { --max: min(100svh - 90px, 1000px); container-type: inline-size; position: relative; display: grid; place-items: center; width: min(100vw - 40px, 1000px); margin: 34px auto 0; }
+.bar { position: absolute; z-index: 2; inset: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 20px; padding: 22px var(--pad); opacity: 0; transition: opacity .3s; pointer-events: none; } .is-open .bar { opacity: 1; } .bar button { pointer-events: auto; }
+.shut { display: grid; place-items: center; width: 52px; height: 52px; margin-right: -12px; border: 0; border-radius: 50%; background: none; cursor: pointer; } .shut:hover { background: #5a241018; }
+.bar [data-note] { position: absolute; left: var(--pad); top: 88px; max-width: 13em; font-size: 17px; line-height: 1.35; }
+@media (max-width: 1000px) { .seat { --max: calc(100svh - 170px); margin-top: 60px; } .bar { padding-block: 16px; } .bar [data-note] { position: fixed; inset: auto var(--pad) 18px; max-width: none; text-align: center; } }
+</style>
+<noscript><style>.device { opacity: 1; }</style></noscript>
+</head>
+<body>
+<div class="walk" data-scene="top">
+  <div class="bed" aria-hidden="true"></div>
+  <nav aria-label="Main"><a href="#install">Install</a><a href="fonts.html">Fonts</a><a href="https://github.com/Jon-Vii/marigold-os/tree/main/docs">Docs</a><a href="https://github.com/Jon-Vii/marigold-os">GitHub</a></nav>
+  <header class="hero" id="top"><h1>MarigoldOS</h1><p class="lead">Open firmware for the Xteink X4 and X3</p><div class="go"><a class="btn" href="#install">Install</a><button class="link" id="try">Try it</button></div></header>
+  <div class="pane"><div class="device portrait" data-reader="gold" data-load="shared/art/euclid.epub shared/art/golden-touch.epub" data-shelf="shared/art/alice-illustrated.epub" data-start="home"></div></div>
+  <div class="scenes">
+    <section class="scene" id="library"><div><h2>Library</h2><button class="link" data-open>Open your own EPUB</button><span data-note role="status"></span></div></section>
+    <section class="scene" id="typography"><div><h2>Typography</h2><div class="rows"><button data-set="typeface">Typeface<span></span><i></i></button><button data-set="size">Type size<span></span><i></i></button><button data-set="weight">Type weight<span></span><i></i></button><button data-set="spacing">Line spacing<span></span><i></i></button><button data-set="alignment">Alignment<span></span><i></i></button><button data-set="margins">Margins<span></span><i></i></button></div><a href="fonts.html">Add your own typeface</a></div></section>
+    <section class="scene" id="pictures"><div><h2>Pictures</h2><div class="prints">
+      <button aria-pressed="true"><img src="shared/art/crane/midas1.jpg" width="397" height="600" alt="Walter Crane’s colour print of the stranger appearing to Midas"></button>
+      <button aria-pressed="false"><img src="shared/art/crane/midas2.jpg" width="404" height="600" alt="Walter Crane’s colour print of Midas’ daughter turned to gold"></button>
+      <button aria-pressed="false"><img src="shared/art/crane/midas3.jpg" width="393" height="600" alt="Walter Crane’s colour print of Midas with the pitcher"></button>
+    </div></div></section>
+    <section class="scene" id="inline"><div><h2>Even mid-sentence</h2><img class="leaf" src="shared/art/byrne.jpg" width="937" height="1200" alt="A page of Oliver Byrne’s Euclid of 1847, with a woodcut initial and coloured shapes set among the words"></div></section>
+    <section class="scene" id="sideways"><div><h2>Either way up</h2><button class="link" id="spin">Turn it</button></div></section>
+    <section class="scene" id="wifi"><div><h2>Books over Wi-Fi</h2><div class="rows ways2"><button aria-pressed="true">With a router<span></span><i>Over your Wi-Fi</i></button><button aria-pressed="false">Without one<span></span><i>Straight from your phone</i></button></div>
+      <figure class="phone"><figcaption>marigold.local</figcaption><img src="shared/art/phone-shelf.png" width="720" height="1180" alt="The page the reader serves to a phone, for adding and removing books"></figure></div></section>
+    <section class="scene" id="sleep"><div><h2>Sleep</h2><button class="link" id="wake">Wake it</button></div></section>
+  </div>
+</div>
+<main>
+<section class="features" id="features">
+  <h2>Features</h2>
+  <div>
+    <section><h3>Typesetting</h3><ul><li>Knuth–Plass repair for loose lines</li><li>TeX hyphenation (English)</li><li>Kerning and hanging punctuation</li><li>Widow and orphan control</li><li>Literata, Merriweather or <a href="fonts.html">your own typeface</a></li></ul></section>
+    <section><h3>Books</h3><ul><li>EPUB 2 and 3, with publisher CSS</li><li>PNG, baseline and progressive JPEG</li><li>Tone mapping and Atkinson dithering</li><li>Chapters streamed from the card, with no size limit</li><li>Page layout cached on the card</li></ul></section>
+    <section><h3>Speed (X4)</h3><dl><div><dt>Page turn</dt><dd>0.32 s</dd></div><div><dt>Wake from sleep</dt><dd>1.5 s</dd></div><div><dt>Laying out a page</dt><dd>0.05 s</dd></div></dl></section>
+    <section><h3>System</h3><ul><li>Rust, <code>no_std</code>, on Embassy</li><li>400 KB of RAM, no heap allocation while reading</li><li>Next page rendered in advance</li><li>Light sleep between page turns on the X4</li><li><a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/FLASHING.md#in-app-update-the-recovery-net">Updates from the SD card</a>, checked by SHA-256</li></ul></section>
+  </div>
+</section>
+<section class="install" id="install">
+  <h2>Install</h2>
+  <div class="pick" role="group" aria-label="Your reader"><button data-pick="x4" aria-pressed="true">Xteink X4</button><button data-pick="x3" aria-pressed="false">Xteink X3</button></div>
+  <!-- tools/build_site.sh writes the version and sizes of the release it publishes -->
+  <div class="facts"><div><span class="k">Version</span><b id="version">v0.10.0</b></div><div id="weight"><span class="k">Size</span><b id="size" data-x4="2.4 MB" data-x3="2.4 MB">2.4 MB</b></div><a href="https://github.com/Jon-Vii/marigold-os/releases/latest">Release notes</a></div>
+  <div class="ways">
+    <div>
+      <h3>Over USB</h3>
+      <div class="go"><esp-web-install-button id="flasher" manifest="manifest-x4.json"><button class="btn" slot="activate">Install over USB</button><span slot="unsupported">This browser can’t install over USB.<br>Use Chrome or Edge on a computer.</span><span slot="not-allowed">Installing needs a secure (https) page.</span></esp-web-install-button><a id="dl" href="firmware-x4.bin" download>Download the .bin</a></div>
+      <ol><li>Wake the reader and connect <span data-cable>a USB-C cable</span>.</li><li>Install, and choose its port.</li><li>Unplug it, and plug it in again.</li></ol>
+    </div>
+    <div>
+      <h3>From an SD card</h3>
+      <div class="go"><a class="btn" id="sd" href="firmware-x4.bin" download="update.bin">Download update.bin</a></div>
+      <ol><li>Copy it to the top folder of the card.</li><li>Plug the reader in, and turn it on holding Power and Up.</li></ol>
+      <p class="fine"><b>If your reader’s USB is locked,</b> this is the only way in. It is untested on locked readers and could leave one unusable. <a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/FLASHING.md#unlocked-vs-locked-units">Check yours first</a></p>
+    </div>
+  </div>
+  <p class="fine"><b>Already on MarigoldOS?</b> Copy <a href="firmware-x4.bin" download="FWUPDATE.BIN">FWUPDATE.BIN</a> (X4) or <a href="firmware-x3.bin" download="FWUPDX3.BIN">FWUPDX3.BIN</a> (X3) to the card and restart.</p>
+</section>
+<section class="open" id="source">
+  <h2>Open source</h2>
+  <div class="rows">
+    <a href="https://github.com/Jon-Vii/marigold-os">Source<span></span><i>GitHub</i></a>
+    <a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/ARCHITECTURE.md">How it works<span></span><i>Architecture</i></a>
+    <a href="https://github.com/Jon-Vii/marigold-os/blob/main/docs/DEVELOPMENT.md">Contribute<span></span><i>Development guide</i></a>
+    <a href="https://github.com/Jon-Vii/marigold-os/releases">What’s new<span></span><i>Releases</i></a>
+    <a href="https://github.com/Jon-Vii/marigold-os/issues">Problems and ideas<span></span><i>Issues</i></a>
+  </div>
+  <div class="close" aria-hidden="true"></div>
+</section>
+</main>
+<footer><p>MIT licensed</p></footer>
+<div class="centre" id="centre" role="dialog" aria-modal="true" aria-label="The reader" tabindex="-1" hidden>
+  <div class="bar"><button class="btn" data-open>Open an EPUB</button><button class="shut" aria-label="Close"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button><span data-note role="status"></span></div>
+  <div class="seat"></div>
+</div>
+<script type="module">
+// The installer. Everything it fetches is on this site: release files elsewhere
+// come without the headers a browser needs to read them.
+const $ = (id) => document.getElementById(id), sd = $("sd"), size = $("size");
+addEventListener("model", ({ detail: m }) => {
+  $("flasher").manifest = `manifest-${m}.json`; $("flasher").setAttribute("manifest", `manifest-${m}.json`);
+  $("dl").href = sd.href = `firmware-${m}.bin`; sd.download="update.bin";
+  if (size.dataset[m]) size.textContent = size.dataset[m];
+  $("weight").hidden = !size.textContent;
+});
+</script>
+<script type="module">
+import { solid } from "./shared/solid.js";
+import { centre } from "./shared/centre.js";
+import { tour } from "./shared/tour.js";
+const $ = (id) => document.getElementById(id), device = document.querySelector(".device");
+const turn = await solid(device).catch((e) => (console.error(e), null)); device.classList.add("is-ready");
+if (turn) device.previousElementSibling.animate({ opacity: [0, 1] }, 400);
+
+const read = { view: "reading", page: 1 }, side = { ...read, orientation: 0 }, narrow = matchMedia("(max-width: 1000px)");
+const prints = [7, 24, 30].map((page) => ({ view: "reading", book: "golden-touch", page, plain: true })); // the plates of The Golden Touch
+const ways = ["wifi", "hotspot"].map((serve) => ({ view: "wireless", serve }));
+const walk = tour(device, [
+  [$("top"), { view: "home" }], [$("library"), { view: "library", select: 4 }], [$("typography"), read],
+  [$("pictures"), prints], [$("inline"), { view: "reading", book: "euclid", chapter: 3, plain: true }], [$("sideways"), side], [$("wifi"), ways], [$("sleep"), { view: "reading", sleeping: true }],
+], { turn, line: () => innerHeight * (narrow.matches ? .78 : .5) });
+centre(device, { dialog: $("centre"), opener: $("try"), turn: walk.turn });
+
+// The steps of a scene are also buttons.
+for (const [id, steps] of [["pictures", prints], ["wifi", ways]]) {
+  const all = [...$(id).querySelectorAll("[aria-pressed]")], mark = (n) => { $(id).dataset.step = n; all.forEach((b, i) => b.setAttribute("aria-pressed", i === n)); };
+  all.forEach((b, i) => b.addEventListener("click", () => { mark(i); walk.pick(steps[i]); }));
+  $(id).addEventListener("scene", (e) => mark(e.detail));
+}
+$("spin").addEventListener("click", () => walk.pick(device.classList.contains("portrait") ? side : read));
+$("wake").addEventListener("click", () => device.reader?.press("power"));
+device.addEventListener("view", (e) => ($("wake").textContent = e.detail.sleeping ? "Wake it" : "Back to sleep"));
+</script>
+<script type="module" src="shared/reader.js"></script>
+<script type="module" src="vendor/esp-web-tools/web/install-button.js"></script>
+</body>
+</html>

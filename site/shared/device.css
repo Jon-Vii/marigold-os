@@ -1,0 +1,49 @@
+/* The simulated reader.  Everything is in em, where 100em is the long side.
+   Pages set --max (longest the reader may get) and the --shell/--key colours. */
+.stage { container-type: inline-size; display: grid; justify-items: center; }
+.device {
+  --L: min(var(--max, 640px), 100cqw);
+  font-size: calc(var(--L) / 100);
+  position: relative; width: 100em; height: 60.5em; flex: none;
+}
+.device.x3 { height: 66em; }
+.device.portrait { --L: min(var(--max, 640px), 165cqw); width: 60.5em; height: 100em; }
+.device.portrait.x3 { --L: min(var(--max, 640px), 151cqw); width: 66em; }
+.shell {
+  position: absolute; left: 50%; top: 50%; width: 100em; height: 60.5em;
+  translate: -50% -50%; border-radius: 4.4em;
+  background: var(--shell, #f2f1ed);
+  box-shadow: var(--shell-shadow, inset 0 0 0 .22em #fff9, inset 0 0 0 .4em #0002, inset -1em -1.2em 2em -1em #0003);
+}
+.x3 .shell { height: 66em; }
+.portrait .shell { rotate: -90deg; }
+.flipped .shell { rotate: 180deg; }
+.glass {
+  position: absolute; left: 12.4em; top: 5.55em; width: 82.4em; height: 49.4em;
+  background: #eeece2; border-radius: .5em; overflow: hidden;
+  box-shadow: var(--glass-shadow, 0 0 0 .3em #0004, 0 0 0 1em #0000000f);
+}
+.x3 .glass { left: 13em; top: 6.2em; width: 80.4em; height: 53.6em; }
+.glass canvas { display: block; width: 100%; height: 100%; }
+.keys { position: absolute; left: 3.6em; width: 4.4em; height: 21em; display: grid; border-radius: 3em; overflow: hidden;
+  background: var(--key, #dddbd5); box-shadow: var(--key-shadow, 0 0 0 .22em #0005, inset 0 .3em .2em #fffa); }
+.keys.top { top: calc(50% - 22.6em); } .keys.low { top: calc(50% + 1.6em); }
+.edge { position: absolute; top: 100%; margin-top: -.1em; height: 1.3em; display: flex; border-radius: 0 0 .6em .6em; overflow: hidden;
+  background: var(--key-side, #bdbab2); box-shadow: 0 0 0 .22em var(--key-line, #0006); }
+.edge.pages { left: 37em; width: 26em; } .edge.power { left: 84em; width: 8em; }
+/* The X4's own keys, measured from the maker's photograph: slim, and close to the edge. */
+.device:not(.x3) .keys { left: 1.25em; width: 2.1em; height: 18.6em; overflow: visible; }
+.device:not(.x3) .keys.top { top: calc(50% - 20.5em); } .device:not(.x3) .keys.low { top: calc(50% + 1.9em); }
+.device:not(.x3) .edge.pages { left: 64.1em; width: 13.8em; } .device:not(.x3) .edge.power { left: 85.8em; width: 6.4em; }
+.device:not(.x3) .keys button::after { content: ""; position: absolute; inset: 0 -5em 0 -3em; }
+.device:not(.x3) .keys button:first-child { border-radius: 3em 3em 0 0; } .device:not(.x3) .keys button:last-child { border-radius: 0 0 3em 3em; }
+.shell button { flex: 1; border: 0; padding: 0; background: none; cursor: pointer; touch-action: manipulation; position: relative; }
+.keys button + button { border-top: max(1.5px, .2em) solid var(--key-line, #0004); }
+.edge button + button { border-left: max(1.5px, .2em) solid var(--key-line, #0006); }
+.edge { overflow: visible; } .edge button::after { content: ""; position: absolute; inset: -14px 0 -22px; }
+.shell button:hover { background: #0000000f; } .shell button:active { background: #0003; }
+.shell button:focus-visible { outline: 3px solid var(--focus, #d4420c); outline-offset: -3px; } .device:not(.x3) .keys button:focus-visible { outline-offset: 2px; }
+.device.drag .glass::after { content: "Drop to open"; position: absolute; inset: 0; display: grid; place-items: center; background: #eeece2ee; color: #161614; font-size: 4em; }
+.portrait.drag .glass::after { rotate: 90deg; }
+.sheet { display: block; width: 100%; height: auto; aspect-ratio: 3 / 5; background: #eeece2; }
+[data-note]:empty { display: none; }
