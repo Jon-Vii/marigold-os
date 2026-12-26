@@ -190,7 +190,7 @@ def main(sources, work):
         body = book.paragraphs(re.sub(r"\\startsubproposition\{([^}]*)\}", r"\n\n\1\n\n", m[k:]))
         statement = "".join(t if t.startswith("\0") or not t.strip() else f"<i>{t}</i>" for t in re.split("(\0[^\0]*\0)", statement))
         lead = small.upper() + " "
-        chapters.append((f"Proposition {numeral}", f'<div class="figleft">\1{letter}\1</div><p>{lead}{statement}</p><p>{figure}</p>{body.removesuffix("</p>")} {"Q. E. F." if m.startswith("problem") else "Q. E. D."}</p>'))
+        chapters.append((f"Proposition {numeral}", f'<div class="figleft">\1{letter}\1</div><p>{lead}{statement}</p><p>{figure}</p>{body.removesuffix("</p>")} Q. E. D.</p>'))
     if len(chapters) != 3 + 48: raise SystemExit(f"{len(chapters) - 3} propositions, not 48")
     chapters.append(("About this edition", "<p>Oliver Byrne’s <i>The First Six Books of the Elements of Euclid</i> was printed by Charles Whittingham for William Pickering in London, in 1847. This is the whole of its first book.</p>"
         "<p style=\"text-align:left\">The initials are cut from that printing. The text and drawings are from Sergey Slyusarev’s edition, github.com/jemmybutton/byrne-euclid, under the Creative Commons Attribution-ShareAlike 4.0 licence. They were set again here for small e-readers. This book is under the same licence: creativecommons.org/licenses/by-sa/4.0</p>"))
